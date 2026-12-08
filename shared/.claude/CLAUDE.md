@@ -129,8 +129,9 @@ last_verified: YYYY-MM-DD   ← コードで確認した最終日
 akari-office の Wi-Fi の外にいるときは、ラボ機（euler・galois・strong-N・Jetson）に直接 ssh できない。Tailscale などのトンネルは社内規定で禁止なので、使わないし勧めない。
 
 - 社外かどうかは、galois（192.168.103.199）・euler（192.168.102.201）・strong-1（192.168.103.123）の 22 番ポートに 1 秒以内に届くかで判断する。どれにも届かなければ社外。
-- GPU を使うコマンドと長いコマンド（`# offload:long`）は、offload hook が自動で `~/.claude/skills/offload/fu-remote.sh` に回す。GitHub の非公開リポジトリ AKARI-Inc/fu-jobs を経由して galois の runner が受け取り、空いているラボ機で動かす。手で投げるときは、リポジトリの中で `fu-remote.sh [--gpu] [--host H] [--detach] -- '<コマンド>'` を実行する。
+- GPU を使うコマンドと長いコマンド（`# offload:long`）は、offload hook が自動で `~/.claude/skills/offload/fu-remote.sh` に回す。GitHub の非公開リポジトリ AKARI-Inc/fu-jobs を経由して、ゲートウェイ（galois・strong-1〜4）のどれかの runner が受け取り、空いているラボ機で動かす。galois が止まっていても残りのゲートウェイが受ける。手で投げるときは、リポジトリの中で `fu-remote.sh [--gpu] [--host H] [--detach] -- '<コマンド>'` を実行する。
 - 送られるのは git で管理している内容だけ。未コミットと未追跡のファイルは送られるが、`.gitignore` の対象（データや重み）は送られない。出力ファイルはラボ機に残る。ログはジョブが終わったときにまとめて表示される。
 - 社外で `ssh euler` や `scp` が失敗しても、繰り返さない。`fu-remote.sh` を使う。
+- 特定の機械で何かしたいとき（ログを見る、GPU やディスクを確かめる、ジョブを止める）は、`fu-remote.sh --host <機械> -- '<コマンド>'` で 1 回ずつ実行する。結果は 20〜40 秒後にまとめて返る。対話シェル、vim、`tmux attach`、GUI は社外では使えない。
 - AMath は codespace 経由で投げるので、社外でもそのまま使える。
 - 仕組みと既知の制限は offload スキルの SKILL.md にある。
