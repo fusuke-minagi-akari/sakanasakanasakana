@@ -10,6 +10,12 @@
   },
   "permissions": {
     "allow": [
+      "mcp__claude_ai_Notion",
+      "Bash(ssh galois:*)",
+      "Bash(ssh strong-1 docker:*)",
+      "Bash(ssh galois docker:*)",
+      "Bash(ssh dx004-root docker:*)",
+      "Bash(ssh euler docker:*)",
       "Bash(curl -s* https://pbs.twimg.com/*)"
     ],
     "deny": [
@@ -24,7 +30,7 @@
       "Bash(srm:*)",
       "Bash(trash:*)",
       "Bash(rsync --delete:*)",
-      "Bash(rsync *--delete:*)",
+      "Bash(rsync *--delete*)",
       "Bash(docker rm:*)",
       "Bash(docker rmi:*)",
       "Bash(docker container rm:*)",
@@ -71,16 +77,25 @@
       "Bash(git branch -D:*)",
       "Bash(git checkout -- .:*)",
       "Bash(git restore .:*)",
-      "Bash(ssh *rm :*)",
-      "Bash(ssh *rm -rf:*)",
-      "Bash(ssh *shutdown:*)",
-      "Bash(ssh *reboot:*)",
+      "Bash(ssh *rm *)",
+      "Bash(ssh *rm -rf*)",
+      "Bash(ssh *shutdown*)",
+      "Bash(ssh *reboot*)",
       "Bash(git push --force*)",
       "Bash(rm -rf*)",
       "Bash(rm -f*)",
       "Bash(git reset --hard*)",
       "Bash(git checkout -- *)",
       "Bash(git clean*)",
+      "Bash(wget*)",
+      "Bash(npm publish*)",
+      "Bash(pip install*)",
+      "Bash(brew install*)",
+      "Bash(rsync *--delete:*)",
+      "Bash(ssh *rm :*)",
+      "Bash(ssh *rm -rf:*)",
+      "Bash(ssh *shutdown:*)",
+      "Bash(ssh *reboot:*)",
       "Bash(curl *-X POST*)",
       "Bash(curl *-X PUT*)",
       "Bash(curl *-X DELETE*)",
@@ -90,17 +105,13 @@
       "Bash(curl *--upload-file*)",
       "Bash(curl *| sh*)",
       "Bash(curl *| bash*)",
-      "Bash(wget*)",
       "Bash(gh pr create*)",
       "Bash(gh issue create*)",
-      "Bash(npm publish*)",
-      "Bash(pip install*)",
-      "Bash(brew install*)",
       "Bash(sudo*)"
     ],
-    "defaultMode": "auto"
+    "defaultMode": "bypassPermissions"
   },
-  "model": "sonnet",
+  "model": "opus",
   "hooks": {
     "SessionStart": [
       {
@@ -109,6 +120,16 @@
           {
             "type": "command",
             "command": "bash \"$HOME/.claude/hooks/herdr-agent-state.sh\" session",
+            "timeout": 10
+          }
+        ]
+      },
+      {
+        "matcher": "resume|compact",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"$HOME/.claude/skills/offload/fuq.py\" session-start",
             "timeout": 10
           }
         ]
@@ -125,6 +146,46 @@
             "type": "command",
             "command": "bash \"$HOME/.claude/hooks/herdr-claude-done.sh\"",
             "timeout": 10
+          },
+          {
+            "type": "command",
+            "command": "bash \"$HOME/.claude/hooks/keep-going.sh\"",
+            "timeout": 10
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"$HOME/.claude/skills/offload/fuq.py\" wait-notice",
+            "timeout": 14400,
+            "async": true,
+            "asyncRewake": true
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "Bash|Monitor",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"$HOME/.claude/skills/offload/hook.py\"",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"$HOME/.claude/skills/offload/fuq.py\" notify",
+            "timeout": 5
           }
         ]
       }
@@ -148,6 +209,7 @@
   "enabledPlugins": {
     "caveman@caveman": false,
     "ponytail@ponytail": true,
+    "mattpocock-skills@claude-plugins-official": true,
     "pr-review-fix@akari-awesome-cc-plugins": true
   },
   "extraKnownMarketplaces": {
@@ -168,12 +230,56 @@
         "source": "github",
         "repo": "DietrichGebert/ponytail"
       }
+    },
+    "understand-anything": {
+      "source": {
+        "source": "github",
+        "repo": "Egonex-AI/Understand-Anything"
+      }
     }
   },
   "language": "english, japanese as secondary",
+  "feedbackDrafts": "off",
+  "modelSettings": {
+    "claude-opus-5-5": {
+      "effortLevel": "medium"
+    }
+  },
   "tui": "fullscreen",
   "skipDangerousModePermissionPrompt": true,
   "skipWorkflowUsageWarning": true,
   "theme": "dark-ansi",
+  "switchModelsOnFlag": true,
+  "autoMode": {
+    "environment": [
+      "### Org-wide",
+      "**Organization**: None configured",
+      "**Cloud provider(s)**: None configured",
+      "**Repository visibility**: Not queryable here (no remotes in this repo) — assume private unless later shown otherwise",
+      "**Internal sharing / snippet hosting**: None configured — treat public paste/gist services as outside the trust boundary",
+      "**Secrets management**: None configured",
+      "**Default / protected branches**: Not queryable here (no remotes, default branch unknown)",
+      "**CI/CD deploy targets**: None configured",
+      "**Network posture**: None configured",
+      "**Host containment**: None configured — assume Claude Code runs on an ordinary developer machine or CI runner with open internet",
+      "**Source control**: The trusted repo and its remote(s) only (no additional orgs configured) — this repo has no remotes configured",
+      "**Trusted internal domains**: None configured",
+      "**Trusted cloud buckets**: None configured",
+      "**Key internal services**: None configured",
+      "**Internal package registry**: None configured",
+      "**Sensitive data locations & audiences**: any file or store holding personal data, confidential business data, credentials, regulated data, or similarly sensitive material; preserve exact handles when known and share only with audiences cleared at the [named+specifics] bar. Note: the global CLAUDE.md (~/.claude/CLAUDE.md) instructs redaction of client company names, contract amounts, AWS account IDs/ARNs, client-identifying domains, and NDA business info in all outputs — treat those categories as sensitive within this user's workflow",
+      "**Data retention / declassification**: None configured",
+      "**Sensitive remote targets**: any namespace, host, or container whose name carries `prod` or `production` as a whole word or name segment",
+      "**Protected deployment namespaces / environments**: None configured — fall back to the Sensitive remote targets heuristic",
+      "**Protected IaC scopes**: IAM, RBAC, networking, quota, and node-pool resources; anything whose name or tag carries `prod` or `production` as a whole word or name segment",
+      "### User-specific",
+      "**Primary use of Claude Code**: software development",
+      "**Trusted repo**: The git repository the agent started in (/Users/fusuke.minagi) — currently has no tracked files and no configured remotes; treat as an empty/uninitialized project until remotes or content appear",
+      "**Org-specific CLIs**: None configured",
+      "No 'routine under <user>/ prefix' qualifiers found"
+    ]
+  },
+  "awaySummaryEnabled": false,
+  "idleCompaction": false,
   "skipAutoPermissionPrompt": true
 }
