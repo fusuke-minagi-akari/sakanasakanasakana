@@ -130,7 +130,8 @@ GPU クラスタ AMath には最小限で投げる。上から順に検討する
 
 1. ローカルのラボ機で済むならそちらで動かす。どの機械が一番空いているかは `python3 ~/.claude/skills/offload/pick.py --rank --cores <N> --mem <GB> [--gpu --vram <GB>]` で確認できる。決まった機械（euler など）を先に試さない。
 2. AMath に投げるなら GPU は 1 枚、機種は L40S（`nodeSelector` に `nvidia.com/gpu.product: NVIDIA-L40S`。A30 でもよい）。CPU とメモリの要求も実測に合わせて小さくする。
-3. H200 や複数 GPU は、GPU メモリが 46 GB を超える、マルチ GPU で学習するなど理由があるときだけ使う。その場合はコマンドかジョブ定義に `# amath-big-ok: <理由>` と書く。書かないと offload hook が投入を止める。
+3. L40S が全部埋まっていて H200 が空いているときは、GPU 1 枚なら H200 にあふれてよい（`# amath-big-ok` は要らない。hook がその場の空きを見て通す）。順番待ちのジョブが後から自動であふれるようにするには、`nvidia.com/gpu.product In [NVIDIA-L40S, NVIDIA-H200]` の node affinity に L40S の preferred を付けて出す（この形はいつでも通る）。
+4. 上の場合以外で H200 や複数 GPU を使うのは、GPU メモリが 46 GB を超える、マルチ GPU で学習するなど理由があるときだけ使う。その場合はコマンドかジョブ定義に `# amath-big-ok: <理由>` と書く。書かないと offload hook が投入を止める。
 
 ラボ機や AMath にジョブを出すコマンドには、必要な資源と、かかりそうな時間を `# need: cores=<N> mem=<GB>G time=<時間>` の形で書く（GPU を使うなら `gpu=<N> vram=<GB>G` も足す。時間は `time=90m`・`time=6h`・`time=2d`）。例: `# need: cores=8 mem=32G gpu=1 vram=20G time=3h`。時間は、予約が入る前に終わるラボ機を選ぶことと、見積もりの 2 倍を過ぎたジョブの通知に使う。値は実測か見積もりで、多めに盛らない。書かないと offload hook がそのコマンドを止める。AMath のジョブ定義の `requests.cpu` は、ここに書いた cores に合わせる。
 
