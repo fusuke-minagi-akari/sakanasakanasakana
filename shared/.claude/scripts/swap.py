@@ -195,7 +195,7 @@ def main():
         sid = os.path.basename(p).removesuffix(".jsonl")[-36:]  # codex: rollout-<ts>-<uuid>
         if kind == "claude":
             title, cwd, acct = claude_info(p)
-            label = live.get(sid) or accounts.get(acct, "claude?")
+            label = live.get(sid) or accounts.get(acct, "claude (?)")
         else:
             title, cwd = codex_info(p, ctitles)
             label = "codex"
@@ -216,7 +216,8 @@ def main():
             where = paint("2", fit(where, max(room - len(name), 0))) if where else ""
             print(f" {i + 1:>3}  {ago(mtime):<11} {live_mark} {tool} {name}{where}")
         print(paint("2", f"  showing {first + 1}-{min(first + PAGE, len(view))} of {len(view)}"
-                         + ("  ·  ● = open in another Claude window" if any(r[3] in live for r in view) else "")))
+                         + ("  ·  ● = open in another Claude window" if any(r[3] in live for r in view) else "")
+                         + ("  ·  (?) = account not recorded (older Claude)" if any(r[6] == "claude (?)" for r in view) else "")))
 
     print(paint("1", f"Continue a session in {TARGETS[target]}"))
     print(paint("2", f"   #  {'last active':<11}   {'last ran in':<11} session"))
