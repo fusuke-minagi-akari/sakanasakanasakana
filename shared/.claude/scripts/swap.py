@@ -1,10 +1,16 @@
 #!/usr/bin/env python3
-"""Pick a recent Claude/Codex session and continue it on a|c (Claude accounts) or x (Codex).
+"""Pick any Claude/Codex session and continue it on a|c (Claude accounts) or x (Codex).
 
-usage: swap.py a|c|x [extra args for the target CLI]
+usage: swap.py a|c|x [extra args for the target CLI]   (aliases: swap-a, swap-c, swap-x)
   claude -> claude : real `claude --resume` (shared transcripts, see claude-c.sh)
   codex  -> codex  : real `codex resume`
-  cross-tool       : transcript rendered to ~/.claude/handoffs/<id>.md, target started with a prompt to read it
+  cross-tool       : transcript rendered to ~/.claude/handoffs/<tool>-<id>.md, target started with a prompt to read it
+
+The list covers every session, newest first, 20 per page. Names are each tool's automatic title
+(Claude aiTitle, Codex thread_name), else the first user message. "last ran in" is claude / claude-c / codex:
+the running process's account for open sessions, else the transcript's last accountUuid.
+At the prompt: number = open, Enter = next page, words = search title/folder/account ("/3396" for numbers),
+* = all, q = quit. ● = still open in another Claude window; resuming it directly asks first.
 """
 import glob, json, mmap, os, shutil, subprocess, sys, time, unicodedata
 

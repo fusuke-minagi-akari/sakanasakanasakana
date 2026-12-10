@@ -67,6 +67,23 @@ sakanasakanasakana/
 | `.claude/skills/*` | カスタムスキル。 |
 | `.claude/scripts/*` | 補助スクリプト（md-to-pdf, claude-status 等）。 |
 
+**Claude 2 アカウントと Codex の切り替え**
+
+| パス | 役割 |
+|---|---|
+| `.claude/scripts/claude-c.sh` | 2 つ目の Claude アカウント `~/.claude-c` を用意する（`claude-c-sync`）。transcript・メモリ・設定などは `~/.claude` へのリンクで共有し、ログイン情報だけアカウントごとに分ける。`claude-c`・`swap-a`・`swap-c` の alias も追加する。 |
+| `.claude/scripts/swap.py` | 本体。`swap-a`（claude）・`swap-c`（claude-c）・`swap-x`（Codex）で、Claude と Codex の全セッションから 1 つ選んで続きを開く。 |
+| `.claude/scripts/claude-swap.sh` | `swap-a` / `swap-c` の alias から呼ばれ、`swap.py` を実行するだけ。 |
+| `.local/bin/swap-x` | `swap.py x` を呼ぶコマンド。alias ではないので、開いたままのシェルでも使える。 |
+
+**`swap-*` の動き**
+
+- 一覧は新しい順に 20 件ずつ表示する。名前は各ツールが自動でつけたタイトル（Claude は `aiTitle`、Codex は `thread_name`）で、無いときは最初の発言を使う。
+- 「last ran in」列には、そのセッションが最後に動いた先を `claude` / `claude-c` / `codex` で出す。起動中のセッションでは、そのプロセスが使っているアカウントを出す。アカウントを記録していない古い Claude のセッションは `claude (?)` と出る。
+- 一覧の下の入力欄で、数字を打つとそのセッションを開き、Enter で次の 20 件を出す。文字を打つと、タイトル・フォルダ・アカウントで絞り込む（数字で探すときは `/3396` のように `/` を付ける）。`*` で全件に戻り、`q` で終わる。
+- 同じツールのセッションはそのまま再開する（`claude --resume` / `codex resume`）。ツールをまたぐときは、会話を `~/.claude/handoffs/<tool>-<id>.md` に書き出し、それを読んでから続けるよう指示して起動する。
+- `●` は別の Claude ウィンドウでまだ開いているセッション。同じセッションを 2 か所で開くと transcript がおかしくなるので、そのまま再開する前に y/N で確認を求める。
+
 ## セットアップ & インストール / Setup & Install
 
 まず clone:
