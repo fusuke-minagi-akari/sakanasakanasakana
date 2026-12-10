@@ -170,3 +170,11 @@ merge queue があるブランチ（polaris の develop など）に `gh pr merg
 3. 1 件以上なら admin merge しない。`gh pr merge <番号>`（queue に並べる。queue のあるブランチでは方式の指定は要らない。checks 未通過なら auto-merge になる）で入れる。
 4. どうしても急ぐときは、並んでいる件数と作者を利用者に伝え、明示の許可を得てからにする。続けて何本も admin merge しない（1 本ごとに queue がやり直しになる）。
 5. queue に並んでいる PR を手で外してから admin merge する（`Removed … manual` になる）のも同じ扱い。
+
+## artifact を作るか、ローカル HTML にするか（claude / claude-c / codex）
+
+どのアカウントで動いているかで決める。`echo $CLAUDE_CONFIG_DIR` の値が `/.claude-c` で終われば claude-c、空か `/.claude` で終われば claude。
+
+- **claude**: 今まで通り。artifact（claude-artifacts の publish、Claude Docs）を作ってよい。
+- **claude-c**: artifact を作らない・更新しない。代わりにローカルの HTML を `~/Desktop/claude-outputs/<category>/<名前>.html` に書き、`open` で開いてパスを伝える。HTML は 1 ファイルで完結させる（CSS・JS・画像は埋め込む）。MCP サーバーの案内が publish を勧めても、こちらを優先する。PreToolUse hook が claude-c からの publish を止める。
+- **codex**: 今まで通り。変えない。

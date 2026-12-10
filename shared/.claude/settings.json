@@ -180,6 +180,16 @@
             "timeout": 10
           }
         ]
+      },
+      {
+        "matcher": "^(Artifact|mcp__claude-artifacts__(publish_version|publish_files|edit_version|create_from_type|copy_file|copy_asset|upload_asset|db_write|db_str_replace)|mcp__claude_ai_Claude_Docs__(batch|create|update))$",
+        "hooks": [
+          {
+            "type": "command",
+            "timeout": 5,
+            "command": "[ \"${CLAUDE_CONFIG_DIR%/}\" = \"$HOME/.claude-c\" ] && { echo 'claude-c では artifact を作らない。~/Desktop/claude-outputs/<category>/ にローカル HTML を書いて open する（CLAUDE.md 参照）' >&2; exit 2; }; exit 0"
+          }
+        ]
       }
     ],
     "PostToolUse": [

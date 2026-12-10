@@ -62,3 +62,8 @@ merge queue があるブランチ（polaris の develop など）に `gh pr merg
 3. 1 件以上なら admin merge しない。`gh pr merge <番号>`（queue に並べる。queue のあるブランチでは方式の指定は要らない。checks 未通過なら auto-merge になる）で入れる。
 4. どうしても急ぐときは、並んでいる件数と作者を利用者に伝え、明示の許可を得てからにする。続けて何本も admin merge しない（1 本ごとに queue がやり直しになる）。
 5. queue に並んでいる PR を手で外してから admin merge する（`Removed … manual` になる）のも同じ扱い。
+
+## artifact とローカル HTML（claude / claude-c / codex）
+
+- codex: 成果物の出し方は今まで通り。変えない。
+- claude（`~/.claude`）は artifact を作ってよい。claude-c（`~/.claude-c`）は artifact を作らず、`~/Desktop/claude-outputs/<category>/` にローカル HTML を書く。codex が claude / claude-c の session を引き継いだときも、codex 自身はこの区別に従わず、今まで通りに出す。
