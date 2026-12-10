@@ -50,20 +50,24 @@ def claude_info(path):
     transcript is ~10s, this is well under a second."""
     try:
         with open(path, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as m:
-            def value(key, last=True):
-                i = (m.rfind if last else m.find)(b'"%s":"' % key)
+            def value(pattern, last=True):
+                i = (m.rfind if last else m.find)(pattern)
                 if i < 0:
                     return None
-                quote = i + len(key) + 3  # opening quote of the value
+                quote = i + len(pattern) - 1  # opening quote of the value
                 raw = m[quote:quote + 4000].decode(errors="replace")
                 try:
                     return json.JSONDecoder().raw_decode(raw)[0]
                 except ValueError:
                     return None
-            title, cwd, acct = value(b"aiTitle"), value(b"cwd", last=False), value(b"accountUuid")
+            title = value(b'"aiTitle":"')
+            cwd = value(b'"cwd":"', last=False)
+            acct = value(b'"type":"session-owner","accountUuid":"')  # other records' accountUuid can lag behind
     except (OSError, ValueError):  # empty file
         return None, None, None
-    if not title:  # no automatic title: first real user message
+    if title:
+        title = " ".join(title.split())
+    else:  # no automatic title: first real user message
         for d in lines(path):
             if d.get("type") == "user" and not d.get("isMeta"):
                 c = d["message"]["content"]
@@ -82,7 +86,7 @@ def codex_titles():
     return {d["id"]: d["thread_name"] for d in lines(index) if d.get("thread_name") and d.get("id")}
 
 
-def codex_info(path, titles={}):
+def codex_info(path, titles):
     title = titles.get(os.path.basename(path).removesuffix(".jsonl")[-36:])
     cwd = None
     for d in lines(path):
@@ -145,9 +149,7 @@ def codex_render(path):
                 out.append(f"## {p['role']}\n{t.strip()}")
         elif p.get("type") in ("function_call", "custom_tool_call", "local_shell_call"):
             arg = str(p.get("arguments") or p.get("input") or p.get("action") or "")
-            if '"sleep' in arg or "sleep " in arg[:40] or "wait" in p.get("name", ""):
-                continue
-            out.append(f"→ {p.get('name', p['type'])}: {str(arg)[:300]}")
+            out.append(f"→ {p.get('name', p['type'])}: {arg[:300]}")
     return out
 
 
@@ -184,14 +186,20 @@ def fit(text, width):
 def main():
     target = sys.argv[1] if len(sys.argv) > 1 else "a"
     extra = sys.argv[2:]
-    if target == "b":
+    if target == "b":  # old swap-c alias
         target = "c"
-    if target not in "acx" or len(target) != 1:
+    if target not in ("a", "c", "x"):
         sys.exit("usage: swap a|c|x")
 
     files = [(p, "claude") for p in glob.glob(f"{HOME}/.claude/projects/*/*.jsonl")]
     files += [(p, "codex") for p in glob.glob(f"{HOME}/.codex/sessions/*/*/*/*.jsonl")]
-    files.sort(key=lambda f: os.path.getmtime(f[0]), reverse=True)
+    mtime = {}
+    for p, _ in files:
+        try:
+            mtime[p] = os.path.getmtime(p)
+        except OSError:  # deleted while listing
+            pass
+    files = sorted((f for f in files if f[0] in mtime), key=lambda f: mtime[f[0]], reverse=True)
     live = live_claude_ids()
     ctitles = codex_titles()
     accounts = claude_accounts()
@@ -207,7 +215,7 @@ def main():
             label = "codex"
             if title is None:
                 continue
-        rows.append((p, kind, cwd or HOME, sid, title or "(untitled)", os.path.getmtime(p), label))
+        rows.append((p, kind, cwd or HOME, sid, title or "(untitled)", mtime[p], label))
 
     cols = shutil.get_terminal_size().columns
 
@@ -249,7 +257,7 @@ def main():
             show(view, first)
         else:
             words = ans.lstrip("/").lower().split()  # "/3396" searches for a number
-            hits = rows if ans == "*" else [r for r in rows if all(w in f"{r[4]} {r[2]} {r[6]}".lower() for w in words)]
+            hits = rows if ans == "*" else [r for r in rows if all(w in f"{r[4]} {r[2].replace(HOME, '~')} {r[6]}".lower() for w in words)]
             if not hits:
                 print(paint("2", "  no match"))
                 continue
@@ -273,14 +281,14 @@ def main():
     if target == "c":
         env["CLAUDE_CONFIG_DIR"] = f"{HOME}/.claude-c"
 
+    tool = "codex" if target == "x" else "claude"
+    if not shutil.which(tool):
+        sys.exit(f"{tool} is not installed on this machine")
     if kind == "claude" and target != "x":
         os.execvpe("claude", ["claude", "--resume", sid, *extra], env)
     if kind == "codex" and target == "x":
         os.execvpe("codex", ["codex", "resume", sid, *extra], env)
 
-    tool = "codex" if target == "x" else "claude"
-    if not shutil.which(tool):
-        sys.exit(f"{tool} is not installed on this machine")
     body = "\n\n".join((claude_render if kind == "claude" else codex_render)(path))
     if not body:
         sys.exit("nothing to hand off: transcript has no readable messages")
@@ -298,4 +306,8 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except KeyboardInterrupt:  # Ctrl-C while the list is loading
+        print()
+        sys.exit(130)

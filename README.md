@@ -71,7 +71,7 @@ sakanasakanasakana/
 
 | パス | 役割 |
 |---|---|
-| `.claude/scripts/claude-c.sh` | 2 つ目の Claude アカウント `~/.claude-c` を用意する（`claude-c-sync`）。transcript・メモリ・設定などは `~/.claude` へのリンクで共有し、ログイン情報だけアカウントごとに分ける。`claude-c`・`swap-a`・`swap-c` の alias も追加する。 |
+| `.claude/scripts/claude-c.sh` | 2 つ目の Claude アカウント `~/.claude-c` を用意する（`claude-c-sync`）。transcript・メモリ・設定などは `~/.claude` へのリンクで共有し、ログイン情報だけアカウントごとに分ける。`claude-c`・`claude-c-sync`・`swap-a`・`swap-c` の alias も追加する。 |
 | `.claude/scripts/swap.py` | 本体。`swap-a`（claude）・`swap-c`（claude-c）・`swap-x`（Codex）で、Claude と Codex の全セッションから 1 つ選んで続きを開く。 |
 | `.claude/scripts/claude-swap.sh` | `swap-a` / `swap-c` の alias から呼ばれ、`swap.py` を実行するだけ。 |
 | `.local/bin/swap-x` | `swap.py x` を呼ぶコマンド。alias ではないので、開いたままのシェルでも使える。 |
