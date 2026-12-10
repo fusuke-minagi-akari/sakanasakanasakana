@@ -208,7 +208,8 @@
   },
   "statusLine": {
     "type": "command",
-    "command": "bash \"$HOME/.claude/scripts/claude-status/statusline.sh\""
+    "command": "bash \"$HOME/.claude/scripts/claude-status/statusline.sh\"",
+    "refreshInterval": 5
   },
   "enabledPlugins": {
     "caveman@caveman": false,

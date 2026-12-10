@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# jobbar "<summary>" <done> <total>   set/update this session's job line in the status bar
+# jobbar clear                         remove it
+# Keyed by the calling session: CLAUDE_CODE_SESSION_ID (claude / claude-c) or CODEX_THREAD_ID (codex).
+# Rendered by ~/.claude/scripts/jobbar/render.sh (used by claude-status/statusline.sh and jobbar/codex_statusline.py).
+set -euo pipefail
+id=${JOBBAR_ID:-${CLAUDE_CODE_SESSION_ID:-${CODEX_THREAD_ID:-}}}
+[[ $id =~ ^[A-Za-z0-9_-]+$ ]] || { echo "jobbar: run from inside a claude/codex session (no valid session id in env)" >&2; exit 1; }
+dir=${JOBBAR_DIR:-$HOME/.cache/jobbar}; mkdir -p "$dir"; f=$dir/$id.json
+if [ "${1:-}" = clear ]; then rm -f "$f"; exit 0; fi
+if [ $# -ne 3 ] || ! [[ $2 =~ ^[0-9]+$ && $3 =~ ^[1-9][0-9]*$ ]]; then
+  echo 'usage: jobbar "<summary>" <done> <total>  |  jobbar clear' >&2; exit 2
+fi
+sum=${1//[[:cntrl:]]/ }   # one line, no escape codes
+tmp=$(mktemp "$f.XXXXXX")   # unique per call: parallel jobbar calls must not share a temp file
+jq -n --arg s "$sum" --argjson d "$2" --argjson t "$3" '{summary:$s,done:$d,total:$t,updated:(now|floor)}' >"$tmp"
+mv "$tmp" "$f"

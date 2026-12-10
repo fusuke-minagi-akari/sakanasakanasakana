@@ -149,6 +149,15 @@ akari-office の Wi-Fi の外にいるときは、ラボ機（euler・galois・s
 - AMath は codespace 経由で投げるので、社外でもそのまま使える。
 - 仕組みと既知の制限は offload スキルの SKILL.md にある。
 
+## 長い仕事の進み具合を表示する（全エージェント共通）
+
+3 ステップ以上ある仕事（実装、ジョブの監視、サーベイ、調査など、短いものも含む）では、最初のコマンドを実行する前に `jobbar "<何をしているか 1 行>" 0 <ステップ数>` を実行して、セッションのステータスバーに要約と進捗バーを出す。ステップが 1 つ終わるたびに同じコマンドで済んだ数を更新し、ステップ数が変わったら直す。仕事が終わったら、最後の返答の前に `jobbar clear` で消す。
+
+- 要約は 60 文字以内で、NDA 対象の名前は入れない。
+- 表示はセッションごとに分かれる（claude/claude-c は `CLAUDE_CODE_SESSION_ID`、codex は `CODEX_THREAD_ID`）。
+- Agent tool から起動されたサブエージェントは `jobbar` を使わない。親と同じセッション ID なので、親の表示を上書きしてしまう。
+- `jobbar` がエラーになっても、やり直さずに仕事を続ける。
+
 ## admin merge（全エージェント共通）
 
 merge queue があるブランチ（polaris の develop など）に `gh pr merge --admin` などで queue を通さずに入れると、queue に並んでいる全 PR の merge group が作り直され、CI（polaris で約 1.5 時間）が最初からやり直しになる。他の人の PR が遅れる。
