@@ -6,7 +6,7 @@ usage: swap.py a|c|x [extra args for the target CLI]
   codex  -> codex  : real `codex resume`
   cross-tool       : transcript rendered to ~/.claude/handoffs/<id>.md, target started with a prompt to read it
 """
-import glob, json, os, shutil, sys, time
+import glob, json, os, shutil, sys, time, unicodedata
 
 HOME = os.path.expanduser("~")
 HANDOFFS = f"{HOME}/.claude/handoffs"
@@ -114,6 +114,35 @@ def codex_render(path):
     return out
 
 
+COLOR = sys.stdout.isatty() and "NO_COLOR" not in os.environ
+TARGETS = {"a": "Claude (account a)", "c": "Claude (account c)", "x": "Codex"}
+
+
+def paint(code, text):
+    return f"\033[{code}m{text}\033[0m" if COLOR else text
+
+
+def ago(t):
+    s = time.time() - t
+    for unit, n in (("d", 86400), ("h", 3600), ("m", 60)):
+        if s >= n:
+            return f"{int(s // n)}{unit} ago"
+    return "now"
+
+
+def fit(text, width):
+    """Cut text to `width` terminal columns (CJK characters take two)."""
+    cw = lambda ch: 2 if unicodedata.east_asian_width(ch) in "WF" else 1
+    if sum(map(cw, text)) <= width:
+        return text
+    out, used = "", 0
+    for ch in text:
+        if used + cw(ch) > width - 1:
+            break
+        out, used = out + ch, used + cw(ch)
+    return out + "…"
+
+
 def main():
     target = sys.argv[1] if len(sys.argv) > 1 else "a"
     extra = sys.argv[2:]
@@ -136,23 +165,43 @@ def main():
         if kind == "codex" and title is None:
             continue
         sid = os.path.basename(p).removesuffix(".jsonl")[-36:]  # codex: rollout-<ts>-<uuid>
-        rows.append((p, kind, cwd or HOME, sid))
-        when = time.strftime("%m/%d %H:%M", time.localtime(os.path.getmtime(p)))
-        mark = "●" if sid in live else " "
-        print(f"{len(rows):2}) {when} {mark}{kind:6} {title or '(untitled)'}  [{(cwd or '').replace(HOME, '~')}]")
-    print("● = still open in a running claude")
+        rows.append((p, kind, cwd or HOME, sid, title or "(untitled)", os.path.getmtime(p)))
+
+    cols = shutil.get_terminal_size().columns
+    print(paint("1", f"Continue a session in {TARGETS[target]}"))
+    print(paint("2", f"  #  {'last active':<11}   tool    session"))
+    for i, (p, kind, cwd, sid, title, mtime) in enumerate(rows, 1):
+        live_mark = paint("32", "●") if sid in live else " "
+        tool = paint("38;5;208" if kind == "claude" else "36", f"{kind:<6}")
+        where = "" if cwd == HOME else "  " + cwd.replace(HOME, "~")
+        room = cols - 29
+        name = fit(title, max(room - len(where), 20))
+        where = paint("2", fit(where, max(room - len(name), 0))) if where else ""
+        print(f" {i:>2}  {ago(mtime):<11} {live_mark} {tool}  {name}{where}")
+    if any(r[3] in live for r in rows):
+        print(paint("2", "  ● still open in another Claude window; resuming it directly asks first"))
     try:
-        n = int(input("continue which? [1] ").strip() or "1")
+        ans = input(f"Pick 1-{len(rows)} (Enter = 1, q = quit): ").strip() or "1"
+        if ans.lower() == "q":
+            sys.exit(0)
+        n = int(ans)
         assert 1 <= n <= len(rows)
-    except (ValueError, AssertionError, EOFError):
+    except (ValueError, AssertionError):
         sys.exit("no such row")
-    path, kind, cwd, sid = rows[n - 1]
+    except (EOFError, KeyboardInterrupt):
+        print()
+        sys.exit(130)
+    path, kind, cwd, sid = rows[n - 1][:4]
     if not os.path.isdir(cwd):
         print(f"warning: {cwd} is gone, starting in ~", flush=True)
         cwd = HOME
     os.chdir(cwd)
     if kind == "claude" and target != "x" and sid in live:
-        if input("that session is still open; resuming it twice corrupts the transcript. continue anyway? [y/N] ").lower() != "y":
+        try:
+            ok = input(paint("33", "That session is still open elsewhere; resuming it twice corrupts the transcript. Continue anyway? [y/N] "))
+        except (EOFError, KeyboardInterrupt):
+            ok = ""
+        if ok.strip().lower() != "y":
             sys.exit(1)
 
     env = os.environ.copy()
