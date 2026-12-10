@@ -37,14 +37,25 @@ def claude_info(path):
     return title, cwd
 
 
-def codex_info(path):
-    title = cwd = None
+def codex_titles():
+    """Codex's auto-generated session titles (thread_name), by session id."""
+    index = f"{HOME}/.codex/session_index.jsonl"
+    if not os.path.exists(index):
+        return {}
+    return {d["id"]: d["thread_name"] for d in lines(index) if d.get("thread_name")}
+
+
+def codex_info(path, titles={}):
+    title = titles.get(os.path.basename(path).removesuffix(".jsonl")[-36:])
+    cwd = None
     for d in lines(path):
         p = d.get("payload") or {}
         if d.get("type") == "session_meta":
             if isinstance(p.get("source"), dict) and "subagent" in p["source"]:
                 return None, None  # sub-agent thread: not listed
             cwd = p.get("cwd")
+            if title:
+                return title, cwd
         elif p.get("type") == "message" and p.get("role") == "user":
             t = " ".join(c.get("text", "") for c in p.get("content", []))
             if not noise(t):
@@ -110,12 +121,13 @@ def main():
     files += [(p, "codex") for p in glob.glob(f"{HOME}/.codex/sessions/*/*/*/*.jsonl")]
     files.sort(key=lambda f: os.path.getmtime(f[0]), reverse=True)
     live = live_claude_ids()
+    ctitles = codex_titles()
 
     rows = []
     for p, kind in files:
         if len(rows) == 20:
             break
-        title, cwd = (claude_info if kind == "claude" else codex_info)(p)
+        title, cwd = claude_info(p) if kind == "claude" else codex_info(p, ctitles)
         if kind == "codex" and title is None:
             continue
         sid = os.path.basename(p).removesuffix(".jsonl")[-36:]  # codex: rollout-<ts>-<uuid>
