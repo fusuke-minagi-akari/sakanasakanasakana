@@ -6,7 +6,7 @@ usage: swap.py a|c|x [extra args for the target CLI]
   codex  -> codex  : real `codex resume`
   cross-tool       : transcript rendered to ~/.claude/handoffs/<id>.md, target started with a prompt to read it
 """
-import glob, json, os, shutil, sys, time, unicodedata
+import glob, json, mmap, os, shutil, subprocess, sys, time, unicodedata
 
 HOME = os.path.expanduser("~")
 HANDOFFS = f"{HOME}/.claude/handoffs"
@@ -28,18 +28,44 @@ def noise(text):
                                 "<skill", "<codex_internal_context", "<recommended_plugins", "<task-notification", "[Request interrupted"))
 
 
+def claude_accounts():
+    """accountUuid -> the command that runs that account."""
+    names = {}
+    for cmd, f in (("claude", f"{HOME}/.claude.json"), ("claude-c", f"{HOME}/.claude-c/.claude.json")):
+        try:
+            names[json.load(open(f))["oauthAccount"]["accountUuid"]] = cmd
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+    return names
+
+
 def claude_info(path):
-    title = first = cwd = None
-    for d in lines(path):
-        cwd = cwd or d.get("cwd")
-        if d.get("aiTitle"):
-            title = d["aiTitle"]
-        elif first is None and d.get("type") == "user" and not d.get("isMeta"):
-            c = d["message"]["content"]
-            t = c if isinstance(c, str) else " ".join(x.get("text", "") for x in c if x.get("type") == "text")
-            if not noise(t):
-                first = t.strip().replace("\n", " ")[:70]
-    return title or first, cwd
+    """(title, cwd, accountUuid the session last ran under), found by byte search: full JSON parsing of every
+    transcript is ~10s, this is well under a second."""
+    try:
+        with open(path, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as m:
+            def value(key, last=True):
+                i = (m.rfind if last else m.find)(b'"%s":"' % key)
+                if i < 0:
+                    return None
+                quote = i + len(key) + 3  # opening quote of the value
+                raw = m[quote:quote + 4000].decode(errors="replace")
+                try:
+                    return json.JSONDecoder().raw_decode(raw)[0]
+                except ValueError:
+                    return None
+            title, cwd, acct = value(b"aiTitle"), value(b"cwd", last=False), value(b"accountUuid")
+    except (OSError, ValueError):  # empty file
+        return None, None, None
+    if not title:  # no automatic title: first real user message
+        for d in lines(path):
+            if d.get("type") == "user" and not d.get("isMeta"):
+                c = d["message"]["content"]
+                t = c if isinstance(c, str) else " ".join(x.get("text", "") for x in c if x.get("type") == "text")
+                if not noise(t):
+                    title = t.strip().replace("\n", " ")[:70]
+                    break
+    return title, cwd, acct
 
 
 def codex_titles():
@@ -69,14 +95,19 @@ def codex_info(path, titles={}):
 
 
 def live_claude_ids():
-    ids = set()
+    """sessionId -> command of the account its running process uses."""
+    ids = {}
     for f in glob.glob(f"{HOME}/.claude/sessions/*.json"):
         try:
             d = json.load(open(f))
             os.kill(d["pid"], 0)
-            ids.add(d["sessionId"])
         except (OSError, ValueError, KeyError):
-            pass
+            continue
+        try:
+            env = open(f"/proc/{d['pid']}/environ", "rb").read().decode(errors="replace")
+        except OSError:  # macOS: no /proc
+            env = subprocess.run(["ps", "eww", "-o", "command=", "-p", str(d["pid"])], capture_output=True, text=True).stdout
+        ids[d["sessionId"]] = "claude-c" if f"CLAUDE_CONFIG_DIR={HOME}/.claude-c" in env else "claude"
     return ids
 
 
@@ -115,6 +146,7 @@ def codex_render(path):
 
 
 COLOR = sys.stdout.isatty() and "NO_COLOR" not in os.environ
+PAGE = 20
 TARGETS = {"a": "Claude (account a)", "c": "Claude (account c)", "x": "Codex"}
 
 
@@ -156,42 +188,67 @@ def main():
     files.sort(key=lambda f: os.path.getmtime(f[0]), reverse=True)
     live = live_claude_ids()
     ctitles = codex_titles()
+    accounts = claude_accounts()
 
     rows = []
     for p, kind in files:
-        if len(rows) == 20:
-            break
-        title, cwd = claude_info(p) if kind == "claude" else codex_info(p, ctitles)
-        if kind == "codex" and title is None:
-            continue
         sid = os.path.basename(p).removesuffix(".jsonl")[-36:]  # codex: rollout-<ts>-<uuid>
-        rows.append((p, kind, cwd or HOME, sid, title or "(untitled)", os.path.getmtime(p)))
+        if kind == "claude":
+            title, cwd, acct = claude_info(p)
+            label = live.get(sid) or accounts.get(acct, "claude?")
+        else:
+            title, cwd = codex_info(p, ctitles)
+            label = "codex"
+            if title is None:
+                continue
+        rows.append((p, kind, cwd or HOME, sid, title or "(untitled)", os.path.getmtime(p), label))
 
     cols = shutil.get_terminal_size().columns
+
+    def show(view, first):
+        for i in range(first, min(first + PAGE, len(view))):
+            p, kind, cwd, sid, title, mtime, label = view[i]
+            live_mark = paint("32", "●") if sid in live else " "
+            tool = paint({"claude": "38;5;208", "claude-c": "35", "codex": "36"}.get(label, "2"), f"{label:<11}")
+            where = "" if cwd == HOME else "  " + cwd.replace(HOME, "~")
+            room = cols - 35
+            name = fit(title, max(room - min(len(where), room // 3), 20))  # the title wins over the folder
+            where = paint("2", fit(where, max(room - len(name), 0))) if where else ""
+            print(f" {i + 1:>3}  {ago(mtime):<11} {live_mark} {tool} {name}{where}")
+        print(paint("2", f"  showing {first + 1}-{min(first + PAGE, len(view))} of {len(view)}"
+                         + ("  ·  ● = open in another Claude window" if any(r[3] in live for r in view) else "")))
+
     print(paint("1", f"Continue a session in {TARGETS[target]}"))
-    print(paint("2", f"  #  {'last active':<11}   tool    session"))
-    for i, (p, kind, cwd, sid, title, mtime) in enumerate(rows, 1):
-        live_mark = paint("32", "●") if sid in live else " "
-        tool = paint("38;5;208" if kind == "claude" else "36", f"{kind:<6}")
-        where = "" if cwd == HOME else "  " + cwd.replace(HOME, "~")
-        room = cols - 29
-        name = fit(title, max(room - len(where), 20))
-        where = paint("2", fit(where, max(room - len(name), 0))) if where else ""
-        print(f" {i:>2}  {ago(mtime):<11} {live_mark} {tool}  {name}{where}")
-    if any(r[3] in live for r in rows):
-        print(paint("2", "  ● still open in another Claude window; resuming it directly asks first"))
-    try:
-        ans = input(f"Pick 1-{len(rows)} (Enter = 1, q = quit): ").strip() or "1"
+    print(paint("2", f"   #  {'last active':<11}   {'last ran in':<11} session"))
+    view, first = rows, 0
+    show(view, first)
+    while True:
+        try:
+            ans = input("Number = open · Enter = more · words = search · * = all · q = quit: ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            sys.exit(130)
         if ans.lower() == "q":
             sys.exit(0)
-        n = int(ans)
-        assert 1 <= n <= len(rows)
-    except (ValueError, AssertionError):
-        sys.exit("no such row")
-    except (EOFError, KeyboardInterrupt):
-        print()
-        sys.exit(130)
-    path, kind, cwd, sid = rows[n - 1][:4]
+        if ans.isdigit():
+            if 1 <= int(ans) <= len(view):
+                break
+            print("no such row")
+        elif ans == "":
+            if first + PAGE >= len(view):
+                print(paint("2", "  (end of list)"))
+                continue
+            first += PAGE
+            show(view, first)
+        else:
+            words = ans.lstrip("/").lower().split()  # "/3396" searches for a number
+            hits = rows if ans == "*" else [r for r in rows if all(w in f"{r[4]} {r[2]} {r[6]}".lower() for w in words)]
+            if not hits:
+                print(paint("2", "  no match"))
+                continue
+            view, first = hits, 0
+            show(view, first)
+    path, kind, cwd, sid = view[int(ans) - 1][:4]
     if not os.path.isdir(cwd):
         print(f"warning: {cwd} is gone, starting in ~", flush=True)
         cwd = HOME
