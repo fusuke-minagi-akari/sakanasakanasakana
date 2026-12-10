@@ -1,0 +1,3 @@
+#!/bin/sh
+# continue a recent Claude/Codex session in Codex (see ~/.claude/scripts/swap.py)
+exec python3 "$HOME/.claude/scripts/swap.py" x "$@"
