@@ -49,6 +49,6 @@ merge queue があるブランチ（polaris の develop など）に `gh pr merg
    `gh api graphql -f query='{repository(owner:"AKARI-Inc",name:"polaris"){mergeQueue(branch:"develop"){entries{totalCount}}}}' --jq '.data.repository.mergeQueue.entries.totalCount'`
    （repo とブランチは対象に合わせて変える）
 2. 0 件のときだけ admin merge してよい。
-3. 1 件以上なら admin merge しない。`gh pr merge <番号> --squash`（queue に並べる）で入れる。
+3. 1 件以上なら admin merge しない。`gh pr merge <番号>`（queue に並べる。queue のあるブランチでは方式の指定は要らない。checks 未通過なら auto-merge になる）で入れる。
 4. どうしても急ぐときは、並んでいる件数と作者を利用者に伝え、明示の許可を得てからにする。続けて何本も admin merge しない（1 本ごとに queue がやり直しになる）。
 5. queue に並んでいる PR を手で外してから admin merge する（`Removed … manual` になる）のも同じ扱い。
