@@ -34,6 +34,7 @@ akari-office の Wi-Fi の外にいるときは、ラボ機（euler・galois・s
 - 送られるのは git で管理している内容だけ。未コミットと未追跡のファイルは送られるが、`.gitignore` の対象（データや重み）は送られない。出力ファイルはラボ機に残る。ログはジョブが終わったときにまとめて表示される。
 - 社外で `ssh euler` や `scp` が失敗しても、繰り返さない。`fu-remote.sh` を使う。
 - 特定の機械で何かしたいとき（ログを見る、GPU やディスクを確かめる、ジョブを止める）は、`fu-remote.sh --host <機械> -- '<コマンド>'` で 1 回ずつ実行する。結果は 20〜40 秒後にまとめて返る。対話シェル、vim、`tmux attach`、GUI は社外では使えない。
+- 社外にいる間に、特定のラボ機そのものでやる必要がある作業（そのラボ機の設定の更新、dotfiles の pull など）は、`python3 ~/.claude/skills/offload/fuq.py office <機械> "<理由>" "<コマンド>"` で予約する。社内ネットワークに戻ると自動で実行され、結果はジョブキュー画面（http://127.0.0.1:8765/#officebox）の「Waiting for the office network」に出る。
 - AMath は codespace 経由で投げるので、社外でもそのまま使える。
 - 仕組みと既知の制限は offload スキルの SKILL.md にある。
 
