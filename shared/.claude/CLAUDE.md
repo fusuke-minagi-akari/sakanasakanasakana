@@ -148,3 +148,15 @@ akari-office の Wi-Fi の外にいるときは、ラボ機（euler・galois・s
 - 特定の機械で何かしたいとき（ログを見る、GPU やディスクを確かめる、ジョブを止める）は、`fu-remote.sh --host <機械> -- '<コマンド>'` で 1 回ずつ実行する。結果は 20〜40 秒後にまとめて返る。対話シェル、vim、`tmux attach`、GUI は社外では使えない。
 - AMath は codespace 経由で投げるので、社外でもそのまま使える。
 - 仕組みと既知の制限は offload スキルの SKILL.md にある。
+
+## admin merge（全エージェント共通）
+
+merge queue があるブランチ（polaris の develop など）に `gh pr merge --admin` などで queue を通さずに入れると、queue に並んでいる全 PR の merge group が作り直され、CI（polaris で約 1.5 時間）が最初からやり直しになる。他の人の PR が遅れる。
+
+1. admin merge の前に queue の中身を数える:
+   `gh api graphql -f query='{repository(owner:"AKARI-Inc",name:"polaris"){mergeQueue(branch:"develop"){entries{totalCount}}}}' --jq '.data.repository.mergeQueue.entries.totalCount'`
+   （repo とブランチは対象に合わせて変える）
+2. 0 件のときだけ admin merge してよい。
+3. 1 件以上なら admin merge しない。`gh pr merge <番号> --squash`（queue に並べる）で入れる。
+4. どうしても急ぐときは、並んでいる件数と作者を利用者に伝え、明示の許可を得てからにする。続けて何本も admin merge しない（1 本ごとに queue がやり直しになる）。
+5. queue に並んでいる PR を手で外してから admin merge する（`Removed … manual` になる）のも同じ扱い。

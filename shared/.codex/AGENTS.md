@@ -40,3 +40,15 @@ akari-office の Wi-Fi の外にいるときは、ラボ機（euler・galois・s
 ## AMath の GPU を同僚に譲る（全エージェント共通）
 
 「AMath の H200 を N 枚 X さんに空けて」「自分のキューを下げて」と頼まれたとき、あとで「戻して」「requeue して」と言われたときは、`cat ~/.codex/skills/amath-yield/SKILL.md` を読んで、その手順どおりに進める。hook が「AMath HOLD」と言って止めたら、ユーザーが同僚に GPU を譲っている最中なので、AMath への投入や再投入はしない。消えた自分の job も作り直さない。
+
+## admin merge（全エージェント共通）
+
+merge queue があるブランチ（polaris の develop など）に `gh pr merge --admin` などで queue を通さずに入れると、queue に並んでいる全 PR の merge group が作り直され、CI（polaris で約 1.5 時間）が最初からやり直しになる。他の人の PR が遅れる。
+
+1. admin merge の前に queue の中身を数える:
+   `gh api graphql -f query='{repository(owner:"AKARI-Inc",name:"polaris"){mergeQueue(branch:"develop"){entries{totalCount}}}}' --jq '.data.repository.mergeQueue.entries.totalCount'`
+   （repo とブランチは対象に合わせて変える）
+2. 0 件のときだけ admin merge してよい。
+3. 1 件以上なら admin merge しない。`gh pr merge <番号> --squash`（queue に並べる）で入れる。
+4. どうしても急ぐときは、並んでいる件数と作者を利用者に伝え、明示の許可を得てからにする。続けて何本も admin merge しない（1 本ごとに queue がやり直しになる）。
+5. queue に並んでいる PR を手で外してから admin merge する（`Removed … manual` になる）のも同じ扱い。
