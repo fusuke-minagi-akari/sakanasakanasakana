@@ -106,8 +106,9 @@ for layer in "${LAYERS[@]}"; do
   done < <(find "$base" -type f | sort)
 done
 
-# Codex shares readable/wol with Claude (same SKILL.md, no copy in shared/.codex).
+# Codex uses the same skill directories as Claude.
 # Codex skips a symlinked SKILL.md, so link the whole skill dir.
+link "$REPO/shared/.claude/skills/double-check" "$HOME/.codex/skills/double-check"
 link "$REPO/shared/.claude/skills/readable" "$HOME/.codex/skills/readable"
 link "$REPO/shared/.claude/skills/wol" "$HOME/.codex/skills/wol"
 
