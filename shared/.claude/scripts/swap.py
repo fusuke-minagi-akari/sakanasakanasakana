@@ -6,7 +6,7 @@ usage: swap.py a|c|x [extra args for the target CLI]
   codex  -> codex  : real `codex resume`
   cross-tool       : transcript rendered to ~/.claude/handoffs/<id>.md, target started with a prompt to read it
 """
-import glob, json, os, sys, time
+import glob, json, os, shutil, sys, time
 
 HOME = os.path.expanduser("~")
 HANDOFFS = f"{HOME}/.claude/handoffs"
@@ -29,12 +29,17 @@ def noise(text):
 
 
 def claude_info(path):
-    title = cwd = None
+    title = first = cwd = None
     for d in lines(path):
         cwd = cwd or d.get("cwd")
         if d.get("aiTitle"):
             title = d["aiTitle"]
-    return title, cwd
+        elif first is None and d.get("type") == "user" and not d.get("isMeta"):
+            c = d["message"]["content"]
+            t = c if isinstance(c, str) else " ".join(x.get("text", "") for x in c if x.get("type") == "text")
+            if not noise(t):
+                first = t.strip().replace("\n", " ")[:70]
+    return title or first, cwd
 
 
 def codex_titles():
@@ -42,7 +47,7 @@ def codex_titles():
     index = f"{HOME}/.codex/session_index.jsonl"
     if not os.path.exists(index):
         return {}
-    return {d["id"]: d["thread_name"] for d in lines(index) if d.get("thread_name")}
+    return {d["id"]: d["thread_name"] for d in lines(index) if d.get("thread_name") and d.get("id")}
 
 
 def codex_info(path, titles={}):
@@ -143,7 +148,7 @@ def main():
         sys.exit("no such row")
     path, kind, cwd, sid = rows[n - 1]
     if not os.path.isdir(cwd):
-        print(f"warning: {cwd} is gone, starting in ~")
+        print(f"warning: {cwd} is gone, starting in ~", flush=True)
         cwd = HOME
     os.chdir(cwd)
     if kind == "claude" and target != "x" and sid in live:
@@ -160,6 +165,9 @@ def main():
     if kind == "codex" and target == "x":
         os.execvpe("codex", ["codex", "resume", sid, *extra], env)
 
+    tool = "codex" if target == "x" else "claude"
+    if not shutil.which(tool):
+        sys.exit(f"{tool} is not installed on this machine")
     body = "\n\n".join((claude_render if kind == "claude" else codex_render)(path))
     if not body:
         sys.exit("nothing to hand off: transcript has no readable messages")
@@ -172,8 +180,7 @@ def main():
     prompt = (f"You are taking over a session that was running in {kind}. Its transcript (user/assistant text and tool calls, "
               f"tool outputs omitted) is at {out}. Read it, then tell me in 3-5 lines where we left off and what's next, "
               f"and wait for my go before acting.")
-    print(f"handoff: {out} ({len(body):,} chars)")
-    tool = "codex" if target == "x" else "claude"
+    print(f"handoff: {out} ({len(body):,} chars)", flush=True)
     os.execvpe(tool, [tool, *extra, "--", prompt], env)
 
 
