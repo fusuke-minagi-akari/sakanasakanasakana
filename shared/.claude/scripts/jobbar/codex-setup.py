@@ -23,22 +23,36 @@ def has(pattern):
     return re.search(pattern, text, re.M) is not None
 
 
+def key(name):
+    return rf"^[ \t]*{name}[ \t]*="
+
+
+def header(table):
+    return rf"^[ \t]*\[[ \t]*{re.escape(table)}[ \t]*\][ \t]*(#.*)?$"
+
+
+# Layouts these text edits can't handle safely (dotted `tui.x = ...`,
+# inline `tui = {...}`) are left alone rather than risk a file Codex can't read.
+if has(r"^[ \t]*(tui|features|mcp_servers)[ \t]*[.=]"):
+    sys.exit("codex: skipped (config uses dotted/inline tables; add the jobbar settings by hand)")
+
+
 def ensure_key(text, table, line):
     """Put `line` right under `[table]`, creating the table at the end if missing."""
-    m = re.search(rf"^\[{re.escape(table)}\]\s*$", text, re.M)
+    m = re.search(header(table), text, re.M)
     if not m:
         return text.rstrip("\n") + f"\n\n[{table}]\n{line}\n"
     return text[:m.end()] + f"\n{line}" + text[m.end():]
 
 
-if not has(r"^status_line\s*="):
+if not has(key("status_line")):
     text = ensure_key(text, "tui", 'status_line = ["model-with-reasoning", "context-used", "five-hour-limit", '
                                    '"weekly-limit", "git-branch"]')
-if not has(r"^status_line_provider\s*="):
+if not has(key("status_line_provider")):
     text = ensure_key(text, "tui", 'status_line_provider = { server = "jobbar", tool = "statusline" }')
-if not has(r"^\[mcp_servers\.jobbar\]"):
+if not has(header("mcp_servers.jobbar")):
     text = text.rstrip("\n") + f'\n\n[mcp_servers.jobbar]\ncommand = "python3"\nargs = ["-u", "{script}"]\n'
-if not has(r"^tui_extensions_statusline\s*="):
+if not has(key("tui_extensions_statusline")):
     text = ensure_key(text, "features", "tui_extensions_statusline = true")
 
 if tomllib:

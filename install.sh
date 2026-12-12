@@ -122,7 +122,8 @@ if command -v gh >/dev/null; then
        gh skill list --agent "${agent%%:*}" --scope user --json skillName --jq '.[].skillName' 2>/dev/null | grep -qx yomiyasu; then
       say "  ok    yomiyasu (${agent%%:*})"; continue
     fi
-    run "gh skill install nanaism/yomiyasu yomiyasu --agent ${agent%%:*} --scope user --pin v2.1.1"
+    run "gh skill install nanaism/yomiyasu yomiyasu --agent ${agent%%:*} --scope user --pin v2.1.1" \
+      || say "  warn  yomiyasu (${agent%%:*}) not installed (offline, gh too old or not logged in?)"
   done
 else
   say "  skip  yomiyasu (gh not found)"
