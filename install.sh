@@ -116,7 +116,12 @@ link "$REPO/shared/.claude/skills/wol" "$HOME/.codex/skills/wol"
 # full drafts, so keep them in ~/.yomiyasu instead of each repo's .yomiyasu/.
 if command -v gh >/dev/null; then
   for agent in claude-code:.claude codex:.codex; do
-    [ -e "$HOME/${agent#*:}/skills/yomiyasu/SKILL.md" ] && { say "  ok    yomiyasu (${agent%%:*})"; continue; }
+    # Ask gh where it put the skill: codex skills land in ~/.codex/skills or ~/.agents/skills depending
+    # on the gh version, and re-installing exits non-zero ("already installed"), which aborts this script.
+    if [ -e "$HOME/${agent#*:}/skills/yomiyasu/SKILL.md" ] ||
+       gh skill list --agent "${agent%%:*}" --scope user --json skillName --jq '.[].skillName' 2>/dev/null | grep -qx yomiyasu; then
+      say "  ok    yomiyasu (${agent%%:*})"; continue
+    fi
     run "gh skill install nanaism/yomiyasu yomiyasu --agent ${agent%%:*} --scope user --pin v2.1.1"
   done
 else
