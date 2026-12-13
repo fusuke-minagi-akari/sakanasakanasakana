@@ -1,28 +1,28 @@
 #!/usr/bin/env python3
-"""Spread Claude work over the claude (a) and claude-c (c) accounts by weekly headroom; Codex (x) optional.
+"""Claude の仕事を、週の残り枠に応じて claude (a) と claude-c (c) のアカウントに振り分ける。Codex (x) は任意。
 
-usage: acct_pick.py                    table + recommendation
-       acct_pick.py --best             print only the letter (a|c[|x])
-       acct_pick.py --record ACCT      statusline: merge stdin's rate_limits into ACCT's cache, print "→swap-c" hint
-       acct_pick.py --codex ...        also consider Codex (table/--best/--swap/--run)
-       acct_pick.py --swap ...         exec swap.py <best> (extra args passed through)
-       acct_pick.py --run ...          exec claude / claude-c on the best account (extra args passed through)
-       acct_pick.py --move PANE claude|claude-c     move one herdr pane's Claude (same safety checks)
+usage: acct_pick.py                    表とおすすめを出す
+       acct_pick.py --best             文字だけ出す (a|c[|x])
+       acct_pick.py --record ACCT      statusline 用。stdin の rate_limits を ACCT のキャッシュに混ぜ、"→swap-c" のヒントを出す
+       acct_pick.py --codex ...        Codex も候補に入れる (table/--best/--swap/--run)
+       acct_pick.py --swap ...         swap.py <best> を exec する (残りの引数はそのまま渡す)
+       acct_pick.py --run ...          一番よいアカウントで claude / claude-c を exec する (残りの引数はそのまま渡す)
+       acct_pick.py --move PANE claude|claude-c     herdr のペイン 1 つの Claude を移す (安全確認は同じ)
        acct_pick.py --balance [--apply] [--max N] [--wait HOURS] [--detach] [--only PANE,PANE]
-                    plan (dry run) or move other Claude windows (herdr panes) between accounts. --wait: keep going,
-                    moving windows as they free up (end of turn etc.); --detach: in the background (log: balance.log);
-                    --only: consider just these panes (staged rollout / tests)
+                    ほかの Claude ウィンドウ (herdr のペイン) をアカウント間で移す計画を出す (dry run)、または実際に移す。
+                    --wait: 続けて動き、ウィンドウが空いたら (ターン終了など) 移す。--detach: バックグラウンドで動く
+                    (ログ: balance.log)。--only: このペインだけを対象にする (段階的な展開やテスト用)
 
-Data: every statusline render passes its session's rate_limits to --record. Sessions report the numbers from
-their own last API call, so stale windows report stale numbers: the cache keeps the highest used% per reset
-window (usage only grows inside a window). An account's numbers are only as fresh as its last active session here.
-Codex: rate_limits from the newest ~/.codex/sessions transcript.
+データ: statusline が描画されるたびに、そのセッションの rate_limits が --record に渡る。各セッションは自分の最後の
+API 呼び出しの数字を出すので、古いウィンドウは古い数字を出す。そのためキャッシュはリセット枠ごとに一番高い used% を
+残す (枠の中では使用量は増えるだけ)。アカウントの数字は、この機械でそのアカウントが最後に動いたセッションの時点のもの。
+Codex: 一番新しい ~/.codex/sessions の transcript から rate_limits を読む。
 
-Score = weekly % left / days until the weekly reset ("% per day you may still burn"): budget that resets soon is
-spent first, since leftover is lost at reset. An account whose 5h window is >= 90% used scores 0.
+スコア = 週の残り % / 週のリセットまでの日数 (「1 日あたりまだ使える %」)。リセット時に残りは消えるので、
+早くリセットされる枠から先に使う。5h 枠を 90% 以上使ったアカウントはスコア 0。
 
---balance: target share of windows per account = its score share. Only windows that are certainly safe to
-restart are moved (see movable()); each is /exit-ed in its pane, then resumed there under the other account.
+--balance: アカウントごとのウィンドウ数の目標 = スコアの比率。再起動しても確実に安全なウィンドウだけを移す
+(movable() を参照)。各ウィンドウはそのペインで /exit し、同じペインで別のアカウントとして resume する。
 """
 import concurrent.futures, datetime, fcntl, glob, json, os, re, shlex, subprocess, sys, time
 
@@ -30,25 +30,25 @@ HOME = os.path.expanduser("~")
 CACHE = f"{HOME}/.claude/cache/acct-usage"
 WEEK, FIVE_H = 7 * 86400, 5 * 3600
 LETTER = {"claude": "a", "claude-c": "c", "codex": "x"}
-MARGIN = 1.3  # hint only when best scores 30% above current, so the hint doesn't flap
-# a window must have finished its turn this long ago (lets the user read/answer first; env override for tests)
+MARGIN = 1.3  # 最良のスコアが今より 30% 高いときだけヒントを出す。ヒントがちらつかないようにするため
+# ウィンドウのターンが終わってからこれだけ経っている必要がある (先に利用者が読んだり答えたりできるように。テスト用に env で上書き可)
 IDLE_S = int(os.environ.get("ACCT_PICK_IDLE_S", 90))
-# each move makes the new account re-read the window's whole context once (no prompt cache there): spread them out
+# 移すたびに、新しいアカウントがウィンドウの文脈全体を 1 回読み直す (そちらには prompt cache がない)。だから少しずつ移す
 PER_PASS = 3
-# reasons that won't clear while the process lives: --wait doesn't wait for these windows
+# プロセスが生きている間は消えない理由。--wait はこれらのウィンドウを待たない
 PERMANENT = ("this window", "not in a herdr pane", "open in more than one", "not started from", "launch args",
              "transcript not found", "used ", "published/watches")
 
 
 def window(used, resets_at, length, now):
-    """(used%, seconds to reset); a window whose reset already passed is empty."""
+    """(used%, リセットまでの秒数) を返す。リセット時刻を過ぎた枠は空とみなす。"""
     if used is None or not resets_at or resets_at <= now:
         return 0.0, length
     return float(used), resets_at - now
 
 
 def merge(old, new):
-    """Per window: newer reset wins; same reset -> max used (a stale session can't lower it)."""
+    """枠ごとに、リセットが新しい方を採る。リセットが同じなら used の大きい方を採る (古いセッションが値を下げられないように)。"""
     out = dict(old)
     for k, w in (new or {}).items():
         if not isinstance(w, dict) or w.get("resets_at") is None:
@@ -74,7 +74,7 @@ def record(acct, payload):
         return
     now = time.time()
     span = {"five_hour": FIVE_H, "seven_day": WEEK}
-    # a reset further away than the window is long can't be real; caching it would pin the window until then
+    # 枠の長さより先のリセットはありえない。キャッシュするとその時刻まで枠が固定されてしまう
     rl = {k: w for k, w in rl.items() if isinstance(w, dict) and k in span
           and isinstance(w.get("resets_at"), (int, float)) and w["resets_at"] <= now + span[k] + 3600}
     if not rl:
@@ -82,7 +82,7 @@ def record(acct, payload):
     old = load(acct) or {}
     d = {"rate_limits": merge(old.get("rate_limits") or {}, rl), "seen": int(time.time())}
     if d["rate_limits"] == old.get("rate_limits"):
-        return  # idle sessions re-send old numbers every render: "seen" = when the numbers last changed
+        return  # 止まっているセッションも描画のたびに古い数字を送ってくる。"seen" は数字が最後に変わった時刻
     os.makedirs(CACHE, exist_ok=True)
     tmp = f"{CACHE}/{acct}.json.{os.getpid()}"
     with open(tmp, "w") as f:
@@ -93,7 +93,7 @@ def record(acct, payload):
 def claude(acct, now):
     d = load(acct)
     if d is None:
-        return None  # never seen on this machine
+        return None  # この機械ではまだ一度も見ていない
     rl = d.get("rate_limits") or {}
     w, f = rl.get("seven_day") or {}, rl.get("five_hour") or {}
     return (*window(w.get("used_percentage"), w.get("resets_at"), WEEK, now),
@@ -114,7 +114,7 @@ def codex(now):
                 continue
             rl = (ev.get("payload") or {}).get("rate_limits") or {}
             prim, sec = rl.get("primary") or {}, rl.get("secondary") or {}
-            # the 7-day window is whichever has window_minutes 10080; the other (if any) is the short one
+            # window_minutes が 10080 の方が 7 日枠。もう一方 (あれば) が短い枠
             wk, sh = (prim, sec) if prim.get("window_minutes", 0) >= 10080 else (sec, prim)
             return (*window(wk.get("used_percent"), wk.get("resets_at"), WEEK, now),
                     window(sh.get("used_percent"), sh.get("resets_at"), FIVE_H, now)[0], now - os.path.getmtime(p))
@@ -123,7 +123,7 @@ def codex(now):
 
 def score(r):
     if r is None:
-        return 50.0  # unknown: assume usable but rank below any known account with real headroom
+        return 50.0  # 不明。使えるとみなすが、本当に余裕のある既知のアカウントよりは下にする
     wk_used, to_reset, h5, _ = r
     return (100 - wk_used) / max(to_reset / 86400, 0.25) if h5 < 90 and wk_used < 98 else 0.0
 
@@ -147,20 +147,20 @@ def table(scored):
     print(f"\nbest: {scored[0][0]}  (swap-auto / claude-auto use this)")
 
 
-# ---------- --balance: move other windows ----------
+# ---------- --balance: ほかのウィンドウを移す ----------
 
 KEEP_FLAGS = {"--dangerously-skip-permissions": 0, "--allow-dangerously-skip-permissions": 0, "--permission-mode": 1,
               "--model": 1, "--add-dir": 1, "--settings": 1, "--mcp-config": 1, "--effort": 1, "--chrome": 0, "--ide": 0}
 DROP_FLAGS = {"--resume": 1, "-r": 1, "--continue": 0, "-c": 0}
-# "N background tasks" / "/tasks" also count monitors and crons, which are re-created after a move; running shells,
-# subagents and workflows are checked directly instead
+# "N background tasks" / "/tasks" は monitor と cron も数える。これらは移したあとに作り直す。動いている shell、
+# subagent、workflow は代わりに直接調べる
 FOOTER_BUSY = re.compile(r"\bshells?\b|esc to interrupt")
-# artifact comment watches belong to the account that published, and resume with the session: moving it to the
-# other account silently drops automatic comment replies (seen 12/11 on a moved window), so never move these
+# artifact のコメント監視は publish したアカウントのもので、セッションと一緒に resume される。別のアカウントに移すと
+# コメントへの自動返信が黙って止まる (12/11 に移したウィンドウで確認)。だからこれらは移さない
 ARTIFACT_TOOLS = re.compile(rb'"name":"(Artifact|ArtifactComments)"')
-# in-memory state of the running process that a restart silently drops (running background shells and subagents
-# are checked directly: child processes / subagents/*.meta.json)
-BLOCK_TOOLS = re.compile(rb'"name":"(TeamCreate)"')  # loops/crons/monitors are re-created after the move (rearm)
+# 動いているプロセスのメモリにだけある状態で、再起動すると黙って消えるもの (動いているバックグラウンド shell と
+# subagent は直接調べる: 子プロセス / subagents/*.meta.json)
+BLOCK_TOOLS = re.compile(rb'"name":"(TeamCreate)"')  # loop/cron/monitor は移したあとに作り直す (rearm)
 
 
 def sh(*cmd, timeout=20):
@@ -186,7 +186,7 @@ def alive(pid):
 
 
 def live_sessions():
-    """sessionId -> session file dict (+acct) for every live local interactive Claude."""
+    """この機械で動いている対話型 Claude すべてについて、sessionId -> セッションファイルの dict (+acct) を返す。"""
     out = {}
     for f in glob.glob(f"{HOME}/.claude/sessions/*.json"):
         try:
@@ -200,8 +200,8 @@ def live_sessions():
 
 
 def pane_sessions(sessions):
-    """sessionId -> herdr pane, matched by the pane's foreground claude pid (herdr's own agent_session id can lag
-    behind: after a "Copy to" resume the pane runs a new session id)."""
+    """sessionId -> herdr のペインを返す。ペインの前面にある claude の pid で突き合わせる (herdr 自身の agent_session id は
+    遅れることがある。"Copy to" で resume したあと、ペインは新しい session id で動く)。"""
     by_pid = {s["pid"]: sid for sid, s in sessions.items()}
     out = {}
     for a in (herdr("agent", "list") or {}).get("agents", []):
@@ -215,13 +215,13 @@ def pane_sessions(sessions):
 
 
 def fresh(sid):
-    """Current (session, pane) for a session id, or (None, None)."""
+    """session id に対する今の (session, pane) を返す。なければ (None, None)。"""
     ss = live_sessions()
     return ss.get(sid), pane_sessions(ss).get(sid)
 
 
 def kept_args(pid):
-    """Launch flags to carry over, or None if argv has anything we don't understand (prompt text, unknown flag)."""
+    """引き継ぐ起動フラグを返す。argv に解釈できないもの (プロンプトの文、知らないフラグ) があれば None。"""
     try:
         argv = shlex.split(sh("ps", "-o", "command=", "-p", str(pid)).stdout.strip())[1:]
     except ValueError:
@@ -235,7 +235,7 @@ def kept_args(pid):
         elif name in KEEP_FLAGS:
             n = KEEP_FLAGS[name] if "=" not in a else 0
             if any(set(x) & set("'\"{}") for x in argv[i:i + 1 + n]):
-                return None  # ps drops the original quoting: don't relaunch a mangled value
+                return None  # ps は元のクォートを落とす。崩れた値で起動し直さない
             keep += argv[i:i + 1 + n]
             i += 1 + n
         else:
@@ -247,27 +247,27 @@ ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 
 
 def prompt_text(pane):
-    """What is typed in Claude's prompt box. Claude Code draws its suggested next prompt (and the empty-box hint)
-    dim (ESC[2m); in plain text that looks exactly like an unsent draft, so dim text is dropped. None: no prompt."""
+    """Claude の入力欄に打たれている文字を返す。Claude Code は次のプロンプトの提案 (と空欄のヒント) を薄い色 (ESC[2m) で
+    描く。素の文字にすると送っていない下書きと見分けがつかないので、薄い文字は捨てる。None: 入力欄がない。"""
     lines = sh("herdr", "pane", "read", pane, "--source", "visible", "--lines", "30", "--format", "ansi").stdout.splitlines()
     plain = [ANSI.sub("", l) for l in lines]
-    # the input box's edges; herdr writes a pane label into the rule (at its end, or its start in narrow panes)
-    # (in a narrow pane the label can leave just one ─ at the end)
+    # 入力欄の上下の線。herdr は線の中にペインのラベルを書く (線の終わり、狭いペインでは始め)
+    # (狭いペインでは、ラベルのせいで終わりに ─ が 1 つしか残らないことがある)
     rule = lambda l: l.strip().startswith("───") or l.strip().endswith("─")
-    # the input row sits right under the box's top edge; a ❯ elsewhere is old conversation or a menu
+    # 入力行は欄の上の線のすぐ下にある。それ以外の ❯ は過去の会話かメニュー
     at = [i for i, l in enumerate(plain) if l.lstrip().startswith("❯") and i and rule(plain[i - 1])]
     if not at:
         return None
     box = []
     for raw, l in zip(lines[at[-1]:], plain[at[-1]:]):
         if box and rule(l):
-            break  # bottom edge of the prompt box
+            break  # 入力欄の下の線
         box.append(ANSI.sub("", re.sub(r"\x1b\[2m.*?(\x1b\[0m|\x1b\[22m|$)", "", raw)))
     return " ".join(x.replace("\xa0", " ").strip() for x in box).strip().lstrip("❯").strip()
 
 
 def screen_ok(pane):
-    """Prompt box empty and footer shows no background work / dialog."""
+    """入力欄が空で、フッターにバックグラウンドの仕事やダイアログが出ていないかを調べる。"""
     text = sh("herdr", "pane", "read", pane, "--source", "visible", "--lines", "12").stdout
     rows = [l.rstrip() for l in text.splitlines() if l.strip() and not set(l.strip()) <= set("─")]
     prompt = [i for i, l in enumerate(rows) if l.lstrip().startswith("❯")]
@@ -279,7 +279,7 @@ def screen_ok(pane):
     footer = "\n".join(rows[i + 1:])
     if re.search(r"plan mode on|accept edits on", footer):
         return "permission mode changed in the window (plan/accept-edits): a restart would reset it"
-    if "⧉" in footer:  # Claude Code's marker for artifacts this session watches (tied to the account)
+    if "⧉" in footer:  # このセッションが監視している artifact を示す Claude Code の印 (アカウントに紐づく)
         return "published/watches an artifact (⧉ in footer)"
     m = FOOTER_BUSY.search(footer)
     return f"footer shows '{m.group()}'" if m else None
@@ -291,13 +291,13 @@ def transcript(sid):
 
 
 def session_state(path, started_ms, now=None):
-    """What this process holds only in memory and loses on restart, from its transcript (records since it started):
+    """このプロセスがメモリにだけ持っていて、再起動で失うものを transcript (起動以降の記録) から読む:
     {"crons": [CronCreate input], "monitors": [Monitor input], "wakeup": ScheduleWakeup input + "at" (epoch s) or None,
      "workflows": int still running, "monitor_cmds": [command]}"""
     now = now or time.time()
     since = datetime.datetime.fromtimestamp(started_ms / 1000, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
     uses, crons, monitors, workflows, wakeup, ended, deleted = {}, {}, {}, {}, None, set(), set()
-    cwd = None  # Bash's last working dir
+    cwd = None  # Bash の最後の作業ディレクトリ
     with open(path, "rb") as f:
         for line in f:
             if not (b'"tool_use"' in line or b'"tool_result"' in line or b"task-notification" in line):
@@ -310,10 +310,10 @@ def session_state(path, started_ms, now=None):
                 continue
             content = (d.get("message") or {}).get("content")
             att = d.get("attachment") if isinstance(d.get("attachment"), dict) else {}
-            if isinstance(att.get("prompt"), str):  # notices that arrived mid-turn are queued as attachments
+            if isinstance(att.get("prompt"), str):  # ターンの途中に届いた通知は attachment として並ぶ
                 content = att["prompt"]
             if isinstance(content, list) and all(isinstance(b, dict) and b.get("type") == "text" for b in content):
-                content = "".join(b.get("text", "") for b in content)  # some notices come as text blocks
+                content = "".join(b.get("text", "") for b in content)  # text ブロックで届く通知もある
             if isinstance(content, str):
                 if "<task-notification>" in content and ("<status>" in content or "Monitor expired" in content):
                     ended.update(re.findall(r"<(?:task-id|tool-use-id)>([^<]+)<", content))
@@ -334,7 +334,7 @@ def session_state(path, started_ms, now=None):
                         crons[res["id"]] = (inp, res)
                     elif name == "Monitor" and res.get("taskId"):
                         started = datetime.datetime.fromisoformat(d["timestamp"].replace("Z", "+00:00")).timestamp()
-                        # a monitor never outlives its timeout (<= 30 min), whatever the notices say
+                        # 通知の内容にかかわらず、monitor は timeout (<= 30 分) を超えて生きることはない
                         if res.get("persistent") or inp.get("persistent") or \
                                 started + (res.get("timeoutMs") or inp.get("timeout_ms") or 300000) / 1000 > now:
                             monitors[res["taskId"]] = (inp, b["tool_use_id"])
@@ -348,16 +348,16 @@ def session_state(path, started_ms, now=None):
                   and not (not res.get("recurring", True) and (res.get("nextFireAt") or 0) / 1000 < now)]
     live_mon = [inp for tid, (inp, use) in monitors.items() if tid not in ended and use not in ended]
     running_wf = sum(1 for use, tid in workflows.items() if use not in ended and tid not in ended)
-    if wakeup and wakeup["at"] < now - 120:  # fired and not rescheduled: ended
+    if wakeup and wakeup["at"] < now - 120:  # 発火して予約し直されていない。終わっている
         wakeup = None
     return {"crons": live_crons, "monitors": live_mon, "wakeup": wakeup, "workflows": running_wf,
             "monitor_cmds": [m.get("command") for m in live_mon if m.get("command")], "cwd": cwd}
 
 
 def exit_dialog_filter(rows, st):
-    """The /exit "Background work is running" dialog lists exactly what is still running. Returns (state limited
-    to those items, None) or (None, item) for a listed item this script can't re-create (shell, agent, ...).
-    Tasks stopped from the "↓ to manage" menu leave no trace in the transcript, so this is the only way to tell."""
+    """/exit の "Background work is running" ダイアログには、まだ動いているものがそのまま並ぶ。(その項目だけに絞った state,
+    None) を返す。このスクリプトが作り直せない項目 (shell、agent など) があれば (None, その項目) を返す。
+    "↓ to manage" メニューから止めたタスクは transcript に跡が残らないので、見分ける方法はこれしかない。"""
     try:
         i = next(k for k, r in enumerate(rows) if r.startswith("The following will stop"))
     except StopIteration:
@@ -393,14 +393,14 @@ def exit_dialog_filter(rows, st):
 
 
 def rearm_prompt(st, to, launch_cwd=None):
-    """One line (Enter submits) telling the moved session what the restart reset: its Bash working directory, and
-    the session-only tasks to re-create. None: nothing to say."""
+    """移したセッションに、再起動で元に戻ったものを伝える 1 行 (Enter で送られる)。Bash の作業ディレクトリと、
+    作り直すべきセッション限りのタスク。None: 伝えることがない。"""
     items = [f"CronCreate({json.dumps({k: c[k] for k in ('cron', 'prompt', 'recurring') if k in c}, ensure_ascii=False)})"
              for c in st["crons"]]
     items += [f"Monitor({json.dumps({k: m[k] for k in ('command', 'ws', 'description', 'timeout_ms') if k in m}, ensure_ascii=False)})"
               for m in st["monitors"]]
     w = st["wakeup"]
-    if w:  # (monitors re-created with their full timeout: the session re-arms them on expiry as usual)
+    if w:  # (monitor は timeout をまるごと付けて作り直す。切れたらセッションがいつも通り張り直す)
         items.append("ScheduleWakeup(" + json.dumps({"delaySeconds": int(max(60, w["at"] - time.time())), "prompt": w.get("prompt", ""),
                                                       "reason": w.get("reason", "")}, ensure_ascii=False) + ")")
     cd = st.get("cwd") if st.get("cwd") and st.get("cwd") != launch_cwd else None
@@ -412,11 +412,11 @@ def rearm_prompt(st, to, launch_cwd=None):
     if items:
         msg += ("Session-only tasks ended with the old process. Re-create exactly these, with exactly these arguments: "
                 + " ; ".join(items) + " . ")
-    return msg + "Then reply with one line saying what you did, and do nothing else."  # json.dumps: no raw newline
+    return msg + "Then reply with one line saying what you did, and do nothing else."  # json.dumps: 生の改行は入らない
 
 
 def stateful_since(path, started_ms):
-    """A loop/cron/monitor/workflow/background task started by this process (in-memory; lost on restart)."""
+    """このプロセスが始めた loop/cron/monitor/workflow/バックグラウンドタスク (メモリ上にあり、再起動で消える)。"""
     since = datetime.datetime.fromtimestamp(started_ms / 1000, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
     with open(path, "rb") as f:
         for line in f:
@@ -432,7 +432,7 @@ def subagent_running(path, started_ms):
         try:
             if json.load(open(m)).get("finished") is True:
                 continue
-            if os.path.getmtime(m[:-10] + ".jsonl") * 1000 >= started_ms:  # unfinished (or old format) and from this run
+            if os.path.getmtime(m[:-10] + ".jsonl") * 1000 >= started_ms:  # 終わっていない (または古い形式) で、今回の起動のもの
                 return True
         except (OSError, ValueError):
             return True
@@ -440,7 +440,7 @@ def subagent_running(path, started_ms):
 
 
 def fuq_jobs(sid):
-    """Offload jobs this session still waits on (the waiter process gives up after ~4h, the jobs don't)."""
+    """このセッションがまだ待っている offload ジョブがあるか (待つプロセスは ~4h で諦めるが、ジョブは止まらない)。"""
     import sqlite3
     dbp = os.path.join(os.environ.get("OFFLOAD_CACHE", f"{HOME}/.cache/offload"), "fuq.db")
     if not os.path.exists(dbp):
@@ -451,7 +451,7 @@ def fuq_jobs(sid):
                              "select 1 from launches where session=? and detached=1 and status='started' and t>? limit 1",
                              (sid, sid, time.time() - 7 * 86400)).fetchone() is not None
     except sqlite3.Error:
-        return True  # can't tell -> don't move
+        return True  # 分からない -> 移さない
     
 
 def focused(pane_id):
@@ -459,9 +459,9 @@ def focused(pane_id):
 
 
 def bg_shells(kids, monitor_cmds):
-    """Child commands that are tool shells and not one of the live monitors (which are re-created after a move).
-    Each tool shell runs `... eval '<command>' < /dev/null && pwd -P >| <file>`; ps prints newlines as \\012 and the
-    shell escapes ' as '\\'' or '"'"'. A child is a monitor only if its command equals a live monitor's, once each."""
+    """子プロセスのうち、ツールの shell で、動いている monitor (移したあとに作り直す) ではないコマンドを返す。
+    ツールの shell は `... eval '<command>' < /dev/null && pwd -P >| <file>` を実行する。ps は改行を \\012 と出し、
+    shell は ' を '\\'' か '"'"' とエスケープする。子のコマンドが動いている monitor のコマンドと同じときだけ monitor とみなす (1 つにつき 1 回)。"""
     unq = lambda x: re.sub(r"\s", "", x.replace("\\012", "\n").replace("'\\''", "'").replace("'\"'\"'", "'"))
     mons = [unq(c) for c in monitor_cmds]
     shells = []
@@ -475,17 +475,17 @@ def bg_shells(kids, monitor_cmds):
 
 
 def movable(s, pane, me):
-    """None if this window can be restarted without losing anything, else the reason."""
+    """このウィンドウを何も失わずに再起動できるなら None、できないならその理由を返す。"""
     pid = s["pid"]
     if s["sessionId"] == me or pane["pane_id"] == os.environ.get("HERDR_PANE_ID"):
         return "this window"
-    # "shell" = between turns with a background task (monitor or shell); which one is checked below
+    # "shell" = ターンの合間で、バックグラウンドタスク (monitor か shell) がある。どちらなのかは下で調べる
     if s.get("status") not in ("idle", "shell") or pane.get("agent_status") not in ("idle", "done"):
         return f"turn in progress ({s.get('status')}/{pane.get('agent_status')})"
     if time.time() - s.get("statusUpdatedAt", 0) / 1000 < IDLE_S:
         return f"turn ended < {IDLE_S}s ago"
     if focused(pane["pane_id"]):
-        return "you're in this window (focused)"  # keystrokes during the restart would land in the shell
+        return "you're in this window (focused)"  # 再起動中に打ったキーが shell に入ってしまう
     t = transcript(s["sessionId"])
     if not t:
         return "transcript not found"
@@ -498,7 +498,7 @@ def movable(s, pane, me):
     shells = bg_shells(kids, st["monitor_cmds"])
     if shells:
         return "background shell running"
-    # an idle fuq waiter alone is harmless (it times out); real queued/running jobs or an unread notice are not
+    # 待っているだけの fuq waiter は害がない (いずれ時間切れになる)。実際に並んでいるか動いているジョブ、未読の通知は困る
     if fuq_jobs(s["sessionId"]) or os.path.exists(f"{os.environ.get('OFFLOAD_CACHE', HOME + '/.cache/offload')}/inbox/{s['sessionId']}.jsonl"):
         return "offload job pending / unread job notice"
     info = herdr("pane", "process-info", "--pane", pane["pane_id"])
@@ -521,30 +521,30 @@ def movable(s, pane, me):
 def move(s, pane, to):
     try:
         return _move(s, pane, to)
-    except Exception as e:  # report instead of dying: a pane may already be at its shell
+    except Exception as e:  # 落ちずに報告する。ペインがもう shell に戻っているかもしれない
         return (f"FAILED ({type(e).__name__}: {e}); if pane {pane['pane_id']} is at a shell, resume by hand: "
                 f"cd {shlex.quote(s['cwd'])} && {'claude-c' if to == 'claude-c' else 'claude'} --resume {s['sessionId']}")
 
 
 def _move(s, pane, to):
-    """/exit the window's Claude, wait for it to die, resume the same session there under `to`."""
+    """ウィンドウの Claude を /exit し、終わるのを待ってから、同じペインで同じセッションを `to` として resume する。"""
     s, pane = fresh(s["sessionId"])
     if not (s and pane):
         return "skipped: session no longer in its pane"
     pid, sid, p = s["pid"], s["sessionId"], pane["pane_id"]
-    why = movable(s, pane, None)  # re-check right before acting
+    why = movable(s, pane, None)  # 動く直前にもう一度確かめる
     if why:
         return f"skipped: {why}"
     args = kept_args(pid)
-    state = session_state(transcript(sid), s.get("startedAt", 0))  # what the old process holds in memory
+    state = session_state(transcript(sid), s.get("startedAt", 0))  # 古いプロセスがメモリに持っているもの
     shell = herdr("pane", "process-info", "--pane", p)["process_info"]["shell_pid"]
     now_s = live_sessions().get(sid, {})
-    why = (screen_ok(p) or ("you're in this window (focused)" if focused(p) else None)  # last look before typing
+    why = (screen_ok(p) or ("you're in this window (focused)" if focused(p) else None)  # 打ち込む前の最後の確認
            or (None if now_s.get("status") in ("idle", "shell") else "a turn just started (cron/loop/monitor event)"))
     if why:
         return f"skipped: {why}"
     note = rearm_prompt(state, to, s["cwd"])
-    if note:  # on record before anything happens, in case this move is cut short
+    if note:  # 移す途中で止まったときのため、何かする前に記録しておく
         print(f"  {p} {sid[:8]}: after the move it needs: {note}", flush=True)
     sh("herdr", "pane", "run", p, "/exit")
     deadline = time.time() + 30
@@ -552,14 +552,14 @@ def _move(s, pane, to):
         if not alive(pid):
             break
         if live_sessions().get(sid, {}).get("status") == "busy":
-            deadline = max(deadline, time.time() + 30)  # a turn started at the same moment: /exit runs after it
-        # with monitors/crons/loops running, /exit asks first. "Exit and stop tasks": they are re-created below.
-        # Never "Move to background": the old process would keep the session open while the new one resumes it.
+            deadline = max(deadline, time.time() + 30)  # 同じ瞬間にターンが始まった。/exit はその後に動く
+        # monitor/cron/loop が動いていると、/exit はまず確認してくる。"Exit and stop tasks" を選ぶ。これらは下で作り直す。
+        # "Move to background" は選ばない。新しいプロセスが resume している間も、古いプロセスがセッションを開いたままになる。
         rows = [l.strip() for l in sh("herdr", "pane", "read", p, "--source", "visible", "--lines", "20").stdout.splitlines() if l.strip()]
         if any("Background work is running" in r for r in rows) and any("enter to confirm" in r for r in rows):
             cur = next((r[1:].strip() for r in reversed(rows) if r.startswith("❯")), "")
             limited, unknown = exit_dialog_filter(rows, state)
-            if unknown:  # something only the old process can keep running: stay, leave the window as it was
+            if unknown:  # 古いプロセスでしか動かし続けられないものがある。Stay を選び、ウィンドウはそのままにする
                 for _ in range(8):
                     cur = next((r[1:].strip() for r in reversed(rows) if r.startswith("❯")), "")
                     if re.match(r"(\d+\.\s*)?Stay\b", cur):
@@ -576,13 +576,13 @@ def _move(s, pane, to):
                 sh("herdr", "pane", "send-keys", p, "Enter")
                 time.sleep(1)
             elif any(re.match(r"(\d+\.\s*)?Exit and stop tasks\b", r.lstrip("❯ ").strip()) for r in rows):
-                sh("herdr", "pane", "send-keys", p, "Up")  # option 1 is the top one
-            else:  # unknown wording: leave the dialog for the user rather than guess
+                sh("herdr", "pane", "send-keys", p, "Up")  # 選択肢 1 が一番上
+            else:  # 知らない文言。推測せず、ダイアログは利用者に任せる
                 return f"NEEDS ATTENTION: unexpected exit dialog in pane {p}; choose 'Stay' or exit by hand"
         time.sleep(0.5)
     if alive(pid):
         return "FAILED: /exit didn't stop it (left running)"
-    for _ in range(20):  # only type the resume command into the pane's own shell (not a script that ran claude)
+    for _ in range(20):  # resume のコマンドはペイン自身の shell にだけ打つ (claude を起動したスクリプトには打たない)
         info = (herdr("pane", "process-info", "--pane", p) or {}).get("process_info", {})
         if info.get("foreground_process_group_id") == shell:
             break
@@ -599,14 +599,14 @@ def _move(s, pane, to):
     copy_jobbar(sid, p)
     msg = note
     if msg:
-        for _ in range(30):  # never type into a prompt the user has started using
+        for _ in range(30):  # 利用者が使い始めた入力欄には打ち込まない
             if prompt_text(p) == "" and not focused(p):
                 break
             time.sleep(2)
         else:
             return res + f"; NEEDS ATTENTION: you were typing in it, send it yourself: {msg}"
         sh("herdr", "pane", "run", p, msg)
-        # the "belongs to another account" dialog can wait for the first message: answer it here too
+        # "belongs to another account" のダイアログは最初のメッセージまで出ないことがある。ここでも答える
         again = finish(p, to, cmd)
         if not again.startswith("moved"):
             return res + "; after-move request: " + again
@@ -615,7 +615,7 @@ def _move(s, pane, to):
 
 
 def copy_jobbar(old_sid, p):
-    """jobbar's status line is keyed by session id; a "Copy to" resume gets a new id."""
+    """jobbar のステータス行は session id ごとに持つ。"Copy to" で resume すると id が新しくなるので写す。"""
     new = next((k for k, a in pane_sessions(live_sessions()).items() if a["pane_id"] == p), None)
     d = os.environ.get("JOBBAR_DIR", f"{HOME}/.cache/jobbar")
     if new and new != old_sid and os.path.exists(f"{d}/{old_sid}.json") and not os.path.exists(f"{d}/{new}.json"):
@@ -624,7 +624,7 @@ def copy_jobbar(old_sid, p):
 
 
 def check_rearm(p, old, wait_s=180):
-    """Wait for the re-arm turn to finish, then compare what the new process holds with what the old one held."""
+    """作り直しのターンが終わるのを待ち、新しいプロセスが持つものと古いプロセスが持っていたものを比べる。"""
     key = lambda st: (sorted(json.dumps(c, sort_keys=True) for c in st["crons"]),
                       sorted(json.dumps([m.get("command"), m.get("ws"), m.get("description")]) for m in st["monitors"]),
                       (st["wakeup"] or {}).get("prompt"))
@@ -644,19 +644,19 @@ def check_rearm(p, old, wait_s=180):
             if got == want:
                 return f"re-created {n}/{n} loop/cron/monitor task(s)" if n else "told it its working dir"
             if not busy_seen and time.time() - t0 < 30:
-                continue  # the re-arm turn hasn't started yet (or finished between two looks)
+                continue  # 作り直しのターンがまだ始まっていない (または 2 回の確認の間に終わった)
             return (f"NEEDS ATTENTION: re-created tasks differ (crons {len(got[0])}/{len(want[0])}, monitors "
                     f"{len(got[1])}/{len(want[1])}, loop {'ok' if got[2] == want[2] else 'missing'})")
     return f"NEEDS ATTENTION: no answer to the re-arm request within {wait_s}s ({n} task(s) to re-create)"
 
 
-# Dialogs Claude Code may show after the relaunch, and the answer the user chose for /balance (2026-12-11:
-# auto-confirm, same as they do by hand with swap-c). A key is sent only when a fresh screen read shows that
-# dialog AND the wanted line under the cursor; otherwise one arrow key, then read again.
-DIALOGS = [("belongs to another account", "Copy to"),   # resume of a session owned by the other account
-           ("Copy this session to", "Continue"),        # history-sharing confirmation
-           ("trust this folder", "Yes"),                             # folder trust: the session already ran in this folder
-           ("Stop and wait for limit to reset", "Wait here, then continue automatically")]  # resumed at a usage limit
+# 起動し直したあとに Claude Code が出しうるダイアログと、/balance 用に利用者が選んだ答え (2026-12-11:
+# 自動で確定する。swap-c で手でやるのと同じ)。画面を読み直して、そのダイアログが出ていて、カーソルの行が
+# 狙いの行のときだけキーを送る。そうでなければ矢印キーを 1 回押して、また読む。
+DIALOGS = [("belongs to another account", "Copy to"),   # 別のアカウントのセッションを resume した
+           ("Copy this session to", "Continue"),        # 履歴を共有してよいかの確認
+           ("trust this folder", "Yes"),                             # フォルダの信頼。このセッションはもうこのフォルダで動いていた
+           ("Stop and wait for limit to reset", "Wait here, then continue automatically")]  # 使用量の上限の状態で resume した
 
 
 def finish(p, to, cmd):
@@ -666,8 +666,8 @@ def finish(p, to, cmd):
         rows = [l.strip() for l in sh("herdr", "pane", "read", p, "--source", "visible", "--lines", "30").stdout.splitlines() if l.strip()]
         text = "\n".join(rows)
         cursor = next((r[1:].strip() for r in reversed(rows) if r.startswith("❯")), "")
-        rule = [i for i, r in enumerate(rows) if set(r) <= set("▔")]  # Claude Code draws dialogs under a ▔ rule
-        box = "\n".join(rows[rule[-1] + 1:]) if rule else ""  # old conversation above it never counts
+        rule = [i for i, r in enumerate(rows) if set(r) <= set("▔")]  # Claude Code はダイアログを ▔ の線の下に描く
+        box = "\n".join(rows[rule[-1] + 1:]) if rule else ""  # その上にある過去の会話は数えない
         dialog = next(((d, want) for d, want in DIALOGS if d in box and "enter to confirm" in box), None)
         if dialog and cursor:
             d, want = dialog
@@ -677,7 +677,7 @@ def finish(p, to, cmd):
             cur = [i for i, o in enumerate(options) if o == cursor]
             if is_want(cursor):
                 sh("herdr", "pane", "send-keys", p, "Enter")
-                for _ in range(10):  # never act on the next dialog until this one is gone (its default is "Go Back")
+                for _ in range(10):  # このダイアログが消えるまで次のダイアログには触らない (次のものの既定は "Go Back")
                     time.sleep(0.5)
                     if d not in sh("herdr", "pane", "read", p, "--source", "visible", "--lines", "30").stdout:
                         break
@@ -689,12 +689,12 @@ def finish(p, to, cmd):
                 return f"NEEDS ATTENTION: unexpected dialog in pane: {d}"
             continue
         if "enter to confirm" in box or "esc to cancel" in box:
-            continue  # some other dialog is still drawing; give it time, report on timeout
+            continue  # 別のダイアログがまだ描かれている途中。待って、時間切れなら報告する
         if not box and prompt_text(p) == "":
             info = herdr("pane", "process-info", "--pane", p) or {}
             pids = [q["pid"] for q in info.get("process_info", {}).get("foreground_processes", []) if q.get("argv0") == "claude"]
             new = next((k for k, v in live_sessions().items() if pids and v["pid"] == pids[0]), None)
-            if new and settled:  # same state on two reads 3s apart: no dialog was still about to draw
+            if new and settled:  # 3 秒あけた 2 回の読みで同じ状態。これから出るダイアログはない
                 acct = env_acct(pids[0])
                 return f"moved (session {new[:8]})" if acct == to else f"FAILED: came back on {acct}"
             settled = bool(new)
@@ -704,7 +704,7 @@ def finish(p, to, cmd):
     return f"NEEDS ATTENTION: not back at an empty prompt after 120s: {cmd}"
 
 def plan(only=None):
-    """(head, src, dst, need, movable [(s, pane, None)], skipped [(s, pane, why)]), or a string: nothing to do."""
+    """(head, src, dst, need, movable [(s, pane, None)], skipped [(s, pane, why)]) を返す。やることがなければ文字列を返す。"""
     ranked = rank(False)
     unknown = [n for n, r, _ in ranked if r is None]
     if unknown:
@@ -725,7 +725,7 @@ def plan(only=None):
     src = max(count, key=lambda a: count[a] - want[a])
     dst = "claude-c" if src == "claude" else "claude"
     need = count[src] - want[src]
-    if need <= 1:  # within one window of target: leave it (no flapping)
+    if need <= 1:  # 目標との差が 1 ウィンドウ以内ならそのままにする (行ったり来たりさせない)
         return head + "\nalready balanced"
     me = os.environ.get("CLAUDE_CODE_SESSION_ID")
     dup = {}
@@ -737,7 +737,7 @@ def plan(only=None):
         except (OSError, ValueError, KeyError, TypeError):
             pass
     cands, skipped = [], []
-    # most recently active first: those are the windows actually burning the account's budget
+    # 最近動いたものから先に。実際にアカウントの枠を使っているのはそういうウィンドウだから
     for sid, s in sorted(sessions.items(), key=lambda kv: -kv[1].get("statusUpdatedAt", 0)):
         if s["acct"] != src:
             continue
@@ -758,9 +758,9 @@ def label(s, p):
 
 
 def balance(apply, cap=None, wait_h=0, only=None):
-    """One pass (wait_h=0), or a pass every minute for wait_h hours, so windows that are mid-turn or have a
-    background shell are moved as soon as they become safe. Stops when balanced, when --max moves are done, or
-    when only permanent blockers (loops, monitors, artifact watches, ...) are left."""
+    """1 回だけ回す (wait_h=0)。または wait_h 時間の間 1 分ごとに回し、ターン中やバックグラウンド shell があるウィンドウも
+    安全になりしだい移す。釣り合ったとき、--max 回移し終えたとき、ずっと消えない理由 (loop、monitor、
+    artifact の監視など) のウィンドウしか残っていないときに止まる。"""
     if apply:
         lock = open(f"{CACHE}/.balance.lock", "w")
         try:
@@ -769,7 +769,7 @@ def balance(apply, cap=None, wait_h=0, only=None):
             sys.exit(f"another --balance --apply is already running (log: {CACHE}/balance.log)")
     import signal
     stop = []
-    for sig in (signal.SIGTERM, signal.SIGINT):  # finish the moves in progress, then stop
+    for sig in (signal.SIGTERM, signal.SIGINT):  # 途中の移動を終えてから止まる
         signal.signal(sig, lambda *_: stop.append(1))
     end, moved, first, touched, direction = time.time() + wait_h * 3600, 0, True, set(), None
     while not stop:
@@ -781,7 +781,7 @@ def balance(apply, cap=None, wait_h=0, only=None):
         if direction and direction != (src, dst):
             print(time.strftime("%H:%M:%S"), f"target flipped to {src} -> {dst} (usage changed); stopping instead of moving windows back", flush=True)
             return
-        cands = [c for c in cands if c[1]["pane_id"] not in touched]  # one try per window per run
+        cands = [c for c in cands if c[1]["pane_id"] not in touched]  # 1 回の実行で各ウィンドウは 1 回だけ試す
         pick = cands[:min(need, PER_PASS, cap - moved) if cap else min(need, PER_PASS)]
         waiting = [x for x in skipped if not x[2].startswith(PERMANENT)]
         if first or pick:
@@ -833,7 +833,7 @@ def main():
         if scored[0][0] != acct and scored[0][1] is not None and scored[0][2] > cur * MARGIN:
             print(f"→swap-{LETTER[scored[0][0]]}")
         return
-    if args[:1] == ["--move"] and len(args) == 3 and args[2] in ("claude", "claude-c"):  # one pane, e.g. for tests
+    if args[:1] == ["--move"] and len(args) == 3 and args[2] in ("claude", "claude-c"):  # ペイン 1 つだけ。テストなどに使う
         sessions = live_sessions()
         sid, pane = next(((k, a) for k, a in pane_sessions(sessions).items() if a["pane_id"] == args[1]), (None, None))
         s = sessions.get(sid)
@@ -841,7 +841,7 @@ def main():
             sys.exit(f"no live Claude session in pane {args[1]}")
         if s["acct"] == args[2]:
             sys.exit(f"already on {args[2]}")
-        end = time.time() + 3600 * float(os.environ.get("ACCT_PICK_MOVE_WAIT_H", 0))  # tests: wait for the turn to end
+        end = time.time() + 3600 * float(os.environ.get("ACCT_PICK_MOVE_WAIT_H", 0))  # テスト用: ターンが終わるのを待つ
         last = None
         while (why := movable(s, pane, None)) and not why.startswith(PERMANENT) and time.time() < end:
             if why != last:
@@ -860,7 +860,7 @@ def main():
             wait_h = float(args[args.index("--wait") + 1]) if "--wait" in args else 0
         except (IndexError, ValueError):
             sys.exit("--max / --wait need a number")
-        if "--detach" in args:  # keep going after the calling Claude turn ends; output -> balance.log
+        if "--detach" in args:  # 呼び出した Claude のターンが終わっても動き続ける。出力は balance.log へ
             log = open(f"{CACHE}/balance.log", "a")
             rest = [a for a in sys.argv[1:] if a != "--detach"]
             pid = subprocess.Popen([sys.executable, os.path.abspath(__file__), *rest], stdout=log, stderr=log,
@@ -891,7 +891,7 @@ def main():
 
 
 def selftest_state():
-    """session_state on a synthetic transcript: what a move must re-create, and what it must not resurrect."""
+    """作った transcript で session_state を試す。移すときに作り直すべきものと、生き返らせてはいけないものを確かめる。"""
     import tempfile
     t0 = time.time() - 600
     ts = lambda k: datetime.datetime.fromtimestamp(t0 + k, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
@@ -918,7 +918,7 @@ def selftest_state():
     assert rearm_prompt({**st, "crons": [], "monitors": [], "wakeup": None}, "claude", "/w/sub") is None
     rows = ["Background work is running", "The following will stop when you exit:", "monitor · live",
             "scheduled task · wakes in 10m · loop", "❯ 1. Exit and stop tasks", "2. Move to background and exit", "3. Stay"]
-    lim, unk = exit_dialog_filter(rows, st)  # cron "keep" not listed: stopped from the menu -> not re-created
+    lim, unk = exit_dialog_filter(rows, st)  # cron "keep" は一覧にない。メニューから止めたもの -> 作り直さない
     assert unk is None and lim["crons"] == [] and len(lim["monitors"]) == 1 and lim["wakeup"]
     assert exit_dialog_filter(rows[:2] + ["shell · npm run dev"] + rows[4:], st) == (None, "shell · npm run dev")
 
@@ -928,27 +928,27 @@ def selftest():
     w = lambda c: f"/bin/zsh -c source /x/shell-snapshots/s.sh && eval '{c}' < /dev/null && pwd -P >| /tmp/c-cwd"
     mon = "x=$(kubectl get pods 2>/dev/null)\nwhile true; do echo 'a b'; sleep 5; done"
     shown = mon.replace("\n", "\\012").replace("'", "'\"'\"'")
-    assert bg_shells([w(shown)], [mon]) == []                      # the monitor itself
-    assert bg_shells([w(shown), w(shown)], [mon]) == [w(shown)]    # a same-command background shell is still a shell
+    assert bg_shells([w(shown)], [mon]) == []                      # monitor そのもの
+    assert bg_shells([w(shown), w(shown)], [mon]) == [w(shown)]    # 同じコマンドのバックグラウンド shell は shell のまま
     assert bg_shells([w("npm run dev")], [mon]) == [w("npm run dev")]
     assert bg_shells([w(mon.replace("\n", "\\012").replace("'", "'\\''"))], [mon]) == []
     now = 1_800_000_000
     assert window(40, now + 100, WEEK, now) == (40.0, 100)
-    assert window(40, now - 1, WEEK, now) == (0.0, WEEK)  # reset passed → empty
+    assert window(40, now - 1, WEEK, now) == (0.0, WEEK)  # リセット済み → 空
     w = lambda u, r: {"seven_day": {"used_percentage": u, "resets_at": r}}
     T, N = now, now + WEEK
-    assert merge(w(50, T), w(30, T)) == w(50, T)  # stale session can't lower
+    assert merge(w(50, T), w(30, T)) == w(50, T)  # 古いセッションは値を下げられない
     assert merge(w(50, T), w(60, T)) == w(60, T)
-    assert merge(w(50, T), w(30, T - 60)) == w(50, T)  # reset jitter: same window
-    assert merge(w(50, T), w(5, N)) == w(5, N)   # new window replaces
-    assert merge(w(5, N), w(90, T)) == w(5, N)   # old window ignored
-    assert score((60, 86400, 10, 0)) > score((20, 6 * 86400, 10, 0))  # 40% left/1d beats 80% left/6d
-    assert score((10, 86400, 95, 0)) == 0  # 5h exhausted
+    assert merge(w(50, T), w(30, T - 60)) == w(50, T)  # リセット時刻の揺れ: 同じ枠
+    assert merge(w(50, T), w(5, N)) == w(5, N)   # 新しい枠に置き換わる
+    assert merge(w(5, N), w(90, T)) == w(5, N)   # 古い枠は無視する
+    assert score((60, 86400, 10, 0)) > score((20, 6 * 86400, 10, 0))  # 残り 40%/1 日 は 残り 80%/6 日 より上
+    assert score((10, 86400, 95, 0)) == 0  # 5h 枠を使い切った
     global CACHE
     import tempfile
     CACHE = tempfile.mkdtemp()
     record("claude", {"rate_limits": {"five_hour": {"used_percentage": 9, "resets_at": time.time() + 99 * 3600}}})
-    assert load("claude") is None  # impossible future reset ignored
+    assert load("claude") is None  # ありえない先のリセットは無視する
     print("selftest ok")
 
 
