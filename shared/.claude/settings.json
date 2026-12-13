@@ -214,6 +214,18 @@
           }
         ]
       }
+    ],
+    "StopFailure": [
+      {
+        "matcher": "rate_limit|server_error",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"$HOME/.claude/scripts/rl_resume.py\" hook",
+            "timeout": 5
+          }
+        ]
+      }
     ]
   },
   "statusLine": {
