@@ -499,7 +499,7 @@ def bg_shells(kids, monitor_cmds):
 # ponytail: 単語の許可リストによる判定で、迷ったら「待つだけではない」(= 今まで通りそのウィンドウを待つ) に倒す
 POLL_WORDS = {"done", "fi", "sleep", "echo", "printf", "grep", "egrep", "tail", "head", "wc", "test", "[", "[[", "date",
               "cat", "jq", "true", "false", "pgrep", "seq", "cd", "break", "continue", "id", "ssh", "gh", "kubectl",
-              "python3", "}"}
+              "python3", "}", "ls", "cut", "tr", "basename", "dirname", "stat"}  # (どれも書き込めない・何も起動しない)
 TEST_OPS = {"[", "[[", "test", "=", "!=", "==", "]", "]]"}  # [ ... ] の途中で文が切れた残り (比較の右辺など)
 LEAD = {"!", "timeout", "do", "then", "else", "elif", "if", "while", "until", "{"}
 KUBE_BAD = {"apply", "delete", "create", "patch", "exec", "cp", "run", "edit", "scale", "label", "annotate", "replace", "rollout"}
