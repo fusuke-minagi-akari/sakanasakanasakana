@@ -266,8 +266,9 @@ def prompt_text(pane):
     return " ".join(x.replace("\xa0", " ").strip() for x in box).strip().lstrip("❯").strip()
 
 
-def screen_ok(pane):
-    """入力欄が空で、フッターにバックグラウンドの仕事やダイアログが出ていないかを調べる。"""
+def screen_ok(pane, polls_only=False):
+    """入力欄が空で、フッターにバックグラウンドの仕事やダイアログが出ていないかを調べる。
+    polls_only: 動いている shell は全部、作り直せる待つだけのループだと確かめてある (フッターの "N shells" は数えない)"""
     text = sh("herdr", "pane", "read", pane, "--source", "visible", "--lines", "12").stdout
     rows = [l.rstrip() for l in text.splitlines() if l.strip() and not set(l.strip()) <= set("─")]
     prompt = [i for i, l in enumerate(rows) if l.lstrip().startswith("❯")]
@@ -282,6 +283,8 @@ def screen_ok(pane):
     if "⧉" in footer:  # このセッションが監視している artifact を示す Claude Code の印 (アカウントに紐づく)
         return "published/watches an artifact (⧉ in footer)"
     m = FOOTER_BUSY.search(footer)
+    if m and polls_only and m.group() != "esc to interrupt":
+        return None
     return f"footer shows '{m.group()}'" if m else None
 
 
@@ -296,7 +299,7 @@ def session_state(path, started_ms, now=None):
      "workflows": int still running, "monitor_cmds": [command]}"""
     now = now or time.time()
     since = datetime.datetime.fromtimestamp(started_ms / 1000, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
-    uses, crons, monitors, workflows, wakeup, ended, deleted = {}, {}, {}, {}, None, set(), set()
+    uses, crons, monitors, workflows, wakeup, ended, deleted, bg = {}, {}, {}, {}, None, set(), set(), []
     cwd = None  # Bash の最後の作業ディレクトリ
     with open(path, "rb") as f:
         for line in f:
@@ -323,13 +326,13 @@ def session_state(path, started_ms, now=None):
                 if not isinstance(b, dict):
                     continue
                 if b.get("type") == "tool_use":
-                    uses[b["id"]] = (b["name"], b.get("input") or {})
+                    uses[b["id"]] = (b["name"], b.get("input") or {}, d.get("cwd"))
                     if b["name"] == "CronDelete":
                         deleted.add(str((b.get("input") or {}).get("id")))
                     if b["name"] == "TaskStop":
                         ended.add(str((b.get("input") or {}).get("task_id")))
                 elif b.get("type") == "tool_result" and b.get("tool_use_id") in uses and not b.get("is_error"):
-                    name, inp = uses[b["tool_use_id"]]
+                    name, inp, use_cwd = uses[b["tool_use_id"]]
                     if name == "CronCreate" and res.get("id"):
                         crons[res["id"]] = (inp, res)
                     elif name == "Monitor" and res.get("taskId"):
@@ -342,6 +345,9 @@ def session_state(path, started_ms, now=None):
                         workflows[b["tool_use_id"]] = res.get("taskId") or res.get("runId")
                     elif name == "ScheduleWakeup":
                         wakeup = None if inp.get("stop") else {**inp, "at": (res.get("scheduledFor") or 0) / 1000}
+                    elif name == "Bash" and inp.get("command"):
+                        # 今も動いているかは子プロセスで確かめる (split_shells)。前で始めて後からバックグラウンドに回したものもある
+                        bg.append({**inp, "_cwd": use_cwd})  # 動き始めたときの作業ディレクトリ (作り直しはそこで)
                     if d.get("cwd"):
                         cwd = d["cwd"]
     live_crons = [inp for cid, (inp, res) in crons.items() if cid not in deleted
@@ -351,7 +357,7 @@ def session_state(path, started_ms, now=None):
     if wakeup and wakeup["at"] < now - 120:  # 発火して予約し直されていない。終わっている
         wakeup = None
     return {"crons": live_crons, "monitors": live_mon, "wakeup": wakeup, "workflows": running_wf,
-            "monitor_cmds": [m.get("command") for m in live_mon if m.get("command")], "cwd": cwd}
+            "monitor_cmds": [m.get("command") for m in live_mon if m.get("command")], "cwd": cwd, "bg": bg, "polls": []}
 
 
 def exit_dialog_filter(rows, st):
@@ -369,7 +375,7 @@ def exit_dialog_filter(rows, st):
         items.append(r)
     norm = lambda x: re.sub(r"\s+", " ", x or "").strip().rstrip("…").strip()
     same = lambda a, b: bool(a) and bool(b) and (norm(a).startswith(norm(b)) or norm(b).startswith(norm(a)))
-    crons, mons, wake = [], [], None
+    crons, mons, wake, polls = [], [], None, []
     for it in items:
         parts = [x.strip() for x in it.split("·")]
         kind, text = parts[0], parts[-1]
@@ -379,17 +385,29 @@ def exit_dialog_filter(rows, st):
             m = st["wakeup"] if st["wakeup"] and same(st["wakeup"].get("prompt"), text) else None
         elif kind == "scheduled task":
             m = next((c for c in st["crons"] if c not in crons and same(c.get("prompt"), text)), None)
+        elif kind == "shell":  # 待つだけのループ。項目には Bash の description が出る
+            # 名前の先頭が同じ別の shell と取り違えないよう、完全一致か、… で切られた表示の前方一致だけ
+            hit = lambda b: norm(b.get("description") or b["command"]) == norm(text) or (
+                it.rstrip().endswith("…") and norm(b.get("description") or b["command"]).startswith(norm(text)))
+            m = next((b for b in st.get("polls", []) if b not in polls and hit(b)), None)
         else:
             m = None
         if m is None:
             return None, it
         if kind == "monitor":
             mons.append(m)
+        elif kind == "shell":
+            polls.append(m)
         elif "wakes in" in it:
             wake = m
         else:
             crons.append(m)
-    return {**st, "crons": crons, "monitors": mons, "wakeup": wake}, None
+    return {**st, "crons": crons, "monitors": mons, "wakeup": wake, "polls": polls}, None
+
+
+def rearm_bash(b):
+    """待つだけのループを作り直すコマンド。相対パスが同じ所を指すよう、動き始めたディレクトリで動かす。"""
+    return f"cd {shlex.quote(b['_cwd'])} && {b['command']}" if b.get("_cwd") else b["command"]
 
 
 def rearm_prompt(st, to, launch_cwd=None):
@@ -399,6 +417,8 @@ def rearm_prompt(st, to, launch_cwd=None):
              for c in st["crons"]]
     items += [f"Monitor({json.dumps({k: m[k] for k in ('command', 'ws', 'description', 'timeout_ms') if k in m}, ensure_ascii=False)})"
               for m in st["monitors"]]
+    items += [f"Bash({json.dumps({'command': rearm_bash(b)} | ({'description': b['description']} if b.get('description') else {}) | {'run_in_background': True}, ensure_ascii=False)})"
+              for b in st.get("polls", [])]  # 待つだけのループ。同じコマンドで見張り直す
     w = st["wakeup"]
     if w:  # (monitor は timeout をまるごと付けて作り直す。切れたらセッションがいつも通り張り直す)
         items.append("ScheduleWakeup(" + json.dumps({"delaySeconds": int(max(60, w["at"] - time.time())), "prompt": w.get("prompt", ""),
@@ -474,6 +494,190 @@ def bg_shells(kids, monitor_cmds):
     return shells
 
 
+# 待つだけのループ (遠くのジョブ・CI・PR・キューを見張り、終わったら表示するだけ) は、止めてもその仕事は止まらず、移したあとに
+# 同じコマンドで作り直せる。許可リストに無いコマンド、ファイルへの書き込み、何かを起動しうるものが 1 つでもあれば待つだけとみなさない。
+# ponytail: 単語の許可リストによる判定で、迷ったら「待つだけではない」(= 今まで通りそのウィンドウを待つ) に倒す
+POLL_WORDS = {"done", "fi", "sleep", "echo", "printf", "grep", "egrep", "tail", "head", "wc", "test", "[", "[[", "date",
+              "cat", "jq", "true", "false", "pgrep", "seq", "cd", "break", "continue", "id", "ssh", "gh", "kubectl",
+              "python3", "}"}
+TEST_OPS = {"[", "[[", "test", "=", "!=", "==", "]", "]]"}  # [ ... ] の途中で文が切れた残り (比較の右辺など)
+LEAD = {"!", "timeout", "do", "then", "else", "elif", "if", "while", "until", "{"}
+KUBE_BAD = {"apply", "delete", "create", "patch", "exec", "cp", "run", "edit", "scale", "label", "annotate", "replace", "rollout"}
+
+
+def _skip_paren(s, i):
+    """s[i] は "$(" の直後。対応する ")" の位置を返す (引用の中の括弧は数えない)。"""
+    depth = 1
+    while i < len(s):
+        c = s[i]
+        if c == "\\":
+            i += 2
+            continue
+        if c == "'":
+            i = s.find("'", i + 1)
+            if i < 0:
+                return len(s)
+        elif c == '"':
+            i = _skip_dq(s, i + 1)
+        elif c == "(":
+            depth += 1
+        elif c == ")":
+            depth -= 1
+            if not depth:
+                return i
+        i += 1
+    return len(s)
+
+
+def _skip_dq(s, i):
+    """s[i] は '"' の直後。閉じる '"' の位置を返す。"""
+    while i < len(s):
+        c = s[i]
+        if c == "\\":
+            i += 2
+            continue
+        if c == '"':
+            return i
+        if s.startswith("$(", i):
+            i = _skip_paren(s, i + 2)
+        i += 1
+    return len(s)
+
+
+def _payload(before):
+    """直前の文字列 (同じ文の中) から、次の引用がコマンドとして実行されるか (ssh の遠くのコマンドなど) を決める。"""
+    w = [x for x in before.split() if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=\S*", x)]
+    while w and (w[0] in LEAD or re.fullmatch(r"\d+[smh]?|-\S+", w[0])):
+        w = w[1:]
+    return bool(w) and (w[0] in ("ssh", "bash", "sh", "zsh", "eval") or w[:3] == ["gh", "codespace", "ssh"])
+
+
+def _strip(s):
+    """データの引用 (grep のパターン、--jq の式など) を X に置き換え、コマンドの引用 (ssh の遠くのコマンド、"$(...)") は
+    中身を別の文として展開する。コメントは消す。"""
+    out, i = [], 0
+    while i < len(s):
+        c = s[i]
+        if c == "\\" and i + 1 < len(s):
+            out.append(s[i:i + 2])
+            i += 2
+            continue
+        if c == "#" and (i == 0 or s[i - 1] in " \t\n;"):
+            j = s.find("\n", i)
+            i = len(s) if j < 0 else j
+            continue
+        if c in "'\"":
+            j = (s.find("'", i + 1) if c == "'" else _skip_dq(s, i + 1))
+            j = len(s) if j < 0 else j
+            inner = s[i + 1:j]
+            before = re.split(r"[;&|(\n]", "".join(out))[-1]
+            if _payload(before):
+                out.append(" ; " + _strip(inner) + " ; ")
+            elif c == '"':
+                k, keep = 0, [" X "]
+                while k < len(inner):
+                    if inner[k] == "`":
+                        keep.append(" ; `backtick ; ")
+                    if inner.startswith("$(", k) and not inner.startswith("$((", k):
+                        e = _skip_paren(inner, k + 2)
+                        keep.append(" ; " + _strip(inner[k + 2:e]) + " ; ")
+                        k = e
+                    k += 1
+                out.append("".join(keep))
+            else:
+                out.append(" X ")
+            i = j + 1
+            continue
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
+def _word_ok(w):
+    # 文の頭のキーワード・VAR=値・timeout とその秒数の後ろが本当のコマンド。引用 (X) が頭に来たら、何が動くか分からない
+    while w and (w[0] in LEAD or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=\S*", w[0]) or (w[0] == "timeout" and len(w) > 1)):
+        w = w[2:] if w[0] == "timeout" else w[1:]
+        while w and re.fullmatch(r"-\S+|\d+[smh]?", w[0]):  # timeout のオプションと秒数
+            w = w[1:]
+    if not w:
+        return True
+    if w[0] in ("+", "-", "*", "/", "%", "))") and all(re.fullmatch(r"\d+|\$\w+|[-+*/%]|\)\)", x) for x in w):  # $(( ... )) の残り
+        return True
+    if w[0] == "for":  # for 変数 in 並び (並びの中の $(...) は別の文として調べてある)
+        return len(w) >= 3 and re.fullmatch(r"[A-Za-z_]\w*", w[1]) is not None and w[2] == "in"
+    if w[0] in TEST_OPS or re.fullmatch(r"-[a-z]{1,2}", w[0]):  # [ ... ] の中で $(...) に切られた残り
+        return w[-1] in ("]", "]]") or w[0] in ("[", "[[", "test")
+    c = re.sub(r"^/(usr/)?bin/", "", w[0])
+    if c not in POLL_WORDS:
+        return False
+    if c == "ssh":  # 引用の外で host のあとに続くコマンドも許さない (引用の中身は別の文として調べてある)
+        if any(re.search(r"(?i)command=", x) for x in w):  # -oProxyCommand= など、手元でコマンドを動かすオプション
+            return False
+        rest, i = w[1:], 0
+        while i < len(rest) and rest[i].startswith("-"):
+            i += 2 if rest[i] in ("-o", "-p", "-i", "-l", "-J", "-F") else 1
+        return _word_ok(rest[i + 1:])
+    if c == "gh":
+        sub = w[1:3]
+        if sub[:1] == ["api"]:
+            meth = [x for i, x in enumerate(w) if re.match(r"-X|--method", x)]
+            if meth and not re.search(r"(?i)get$", " ".join(w[w.index(meth[0]):w.index(meth[0]) + 2])):
+                return False  # GET 以外
+            if "graphql" not in w and any(re.match(r"-f|-F|--field|--raw-field|--input", x) for x in w):
+                return False  # REST で値を渡すと POST になる
+            return "--input" not in w
+        if sub[:1] == ["codespace"]:  # 遠くのコマンドは引用なら別の文として調べてある。引用なしで続くものも調べる
+            rest, i = w[3:], 0
+            while i < len(rest) and rest[i].startswith("-") and rest[i] != "--":
+                i += 2 if rest[i] in ("-c", "--codespace", "-R", "--repo", "--profile", "--server-port") else 1
+            rest = rest[i:]
+            return sub[1:] == ["ssh"] and _word_ok(rest[1:] if rest[:1] == ["--"] else rest)
+        return "--web" not in w and sub in (["pr", "view"], ["pr", "checks"], ["pr", "list"], ["run", "view"], ["run", "list"], ["run", "watch"])
+    if c == "kubectl":  # 最初の動詞 (オプションとその値を飛ばした語) が読むだけのもの
+        rest = w[1:]
+        while rest and rest[0].startswith("-"):
+            rest = rest[2:] if rest[0] in ("-n", "--namespace", "--context", "-c", "--kubeconfig", "-l") else rest[1:]
+        return bool(rest) and rest[0] in ("get", "logs", "describe", "wait", "top") and not KUBE_BAD & set(w)
+    if c == "date":
+        return not any(x.startswith(("-s", "--set")) for x in w)
+    if c == "python3":
+        return len(w) > 2 and w[1].endswith("/fuq.py") and w[2] in ("status", "wait", "list")
+    return True
+
+
+def poll_loop(cmd):
+    """このバックグラウンドコマンドが待つだけのループなら True。"""
+    flat = re.sub(r"[\"'\\]", "", cmd)
+    if "mutation" in flat or re.search(r"query=(@|\$)", flat) or "$'" in cmd or "<(" in cmd or "<<" in cmd:
+        return False  # graphql の書き込み (ファイルや変数から読むクエリも), $'...' や <(...), ヒアドキュメントは読み切れない
+    s = _strip(cmd)
+    waits = (re.search(r"\b(until|while|for)\b", s) and re.search(r"\bsleep\b", s)) or re.search(r"\btail\b[^|;]*-[fF]\b", s) \
+        or re.search(r"\bfuq\.py\s+wait\b", s)
+    if not waits:
+        return False
+    s = re.sub(r"(\d?>|&>)\s*/dev/null(?![\w/])|\d?>&\d\b", " ", s)
+    if ">" in s.replace("$((", "").replace("))", ""):  # ファイルに書く
+        return False
+    return all(_word_ok(seg.split()) for seg in re.split(r"\$\(+|[;&|(){}`\n]", s) if seg.strip())
+
+
+def split_shells(kids, st):
+    """動いているバックグラウンド shell を、移したあとに同じコマンドで作り直せる待つだけのループ ([Bash input]) と、
+    それ以外 (止めると仕事が失われうるもの、[子プロセスのコマンド]) に分ける。"""
+    unq = lambda x: re.sub(r"\s", "", x.replace("\\012", "\n").replace("'\\''", "'").replace("'\"'\"'", "'"))
+    cands = list(st.get("bg", []))
+    polls, others = [], []
+    for k in bg_shells(kids, st["monitor_cmds"]):
+        m = re.search(r"eval '(.*)' < /dev/null && pwd -P >\| \S+$", k.strip(), re.S)
+        inp = next((b for b in cands if m and unq(b.get("command", "")) == unq(m.group(1))), None)
+        if inp and poll_loop(inp["command"]):
+            cands.remove(inp)
+            polls.append(inp)
+        else:
+            others.append(k)
+    return polls, others
+
+
 def movable(s, pane, me):
     """このウィンドウを何も失わずに再起動できるなら None、できないならその理由を返す。"""
     pid = s["pid"]
@@ -482,21 +686,22 @@ def movable(s, pane, me):
     # "shell" = ターンの合間で、バックグラウンドタスク (monitor か shell) がある。どちらなのかは下で調べる
     if s.get("status") not in ("idle", "shell") or pane.get("agent_status") not in ("idle", "done"):
         return f"turn in progress ({s.get('status')}/{pane.get('agent_status')})"
-    if time.time() - s.get("statusUpdatedAt", 0) / 1000 < IDLE_S:
-        return f"turn ended < {IDLE_S}s ago"
     if focused(pane["pane_id"]):
         return "you're in this window (focused)"  # 再起動中に打ったキーが shell に入ってしまう
     t = transcript(s["sessionId"])
     if not t:
         return "transcript not found"
+    # statusUpdatedAt は使わない: 使用量の上限で "Continuing automatically" を待つウィンドウでは 1 分ごとに更新され続ける (12/14)
+    if time.time() - os.path.getmtime(t) < IDLE_S:
+        return f"turn ended < {IDLE_S}s ago"
     st = session_state(t, s.get("startedAt", 0))
     if st["workflows"]:
         return "workflow running"
     if st["wakeup"] and st["wakeup"]["at"] - time.time() < 150:
         return "its loop wakes within 2.5 min"
     kids = [sh("ps", "-ww", "-o", "command=", "-p", c).stdout for c in sh("pgrep", "-P", str(pid)).stdout.split()]
-    shells = bg_shells(kids, st["monitor_cmds"])
-    if shells:
+    polls, others = split_shells(kids, st)
+    if others:
         return "background shell running"
     # 待っているだけの fuq waiter は害がない (いずれ時間切れになる)。実際に並んでいるか動いているジョブ、未読の通知は困る
     if fuq_jobs(s["sessionId"]) or os.path.exists(f"{os.environ.get('OFFLOAD_CACHE', HOME + '/.cache/offload')}/inbox/{s['sessionId']}.jsonl"):
@@ -515,7 +720,7 @@ def movable(s, pane, me):
     tool = stateful_since(t, s.get("startedAt", 0))
     if tool:
         return f"used {tool} (in-memory state)"
-    return screen_ok(pane["pane_id"])
+    return screen_ok(pane["pane_id"], polls_only=bool(polls))
 
 
 def move(s, pane, to):
@@ -537,9 +742,13 @@ def _move(s, pane, to):
         return f"skipped: {why}"
     args = kept_args(pid)
     state = session_state(transcript(sid), s.get("startedAt", 0))  # 古いプロセスがメモリに持っているもの
+    kids = [sh("ps", "-ww", "-o", "command=", "-p", c).stdout for c in sh("pgrep", "-P", str(pid)).stdout.split()]
+    state["polls"], others = split_shells(kids, state)
+    if others:
+        return "skipped: background shell running"
     shell = herdr("pane", "process-info", "--pane", p)["process_info"]["shell_pid"]
     now_s = live_sessions().get(sid, {})
-    why = (screen_ok(p) or ("you're in this window (focused)" if focused(p) else None)  # 打ち込む前の最後の確認
+    why = (screen_ok(p, polls_only=bool(state["polls"])) or ("you're in this window (focused)" if focused(p) else None)  # 打ち込む前の最後の確認
            or (None if now_s.get("status") in ("idle", "shell") else "a turn just started (cron/loop/monitor event)"))
     if why:
         return f"skipped: {why}"
@@ -559,6 +768,10 @@ def _move(s, pane, to):
         if any("Background work is running" in r for r in rows) and any("enter to confirm" in r for r in rows):
             cur = next((r[1:].strip() for r in reversed(rows) if r.startswith("❯")), "")
             limited, unknown = exit_dialog_filter(rows, state)
+            if not unknown and state["polls"]:  # 確認のあとで新しい shell が始まっていないか、押す直前に子プロセスを見直す
+                now_kids = [sh("ps", "-ww", "-o", "command=", "-p", c).stdout for c in sh("pgrep", "-P", str(pid)).stdout.split()]
+                if split_shells(now_kids, state)[1]:
+                    unknown = "a background shell that started after the check"
             if unknown:  # 古いプロセスでしか動かし続けられないものがある。Stay を選び、ウィンドウはそのままにする
                 for _ in range(8):
                     cur = next((r[1:].strip() for r in reversed(rows) if r.startswith("❯")), "")
@@ -625,11 +838,12 @@ def copy_jobbar(old_sid, p):
 
 def check_rearm(p, old, wait_s=180):
     """作り直しのターンが終わるのを待ち、新しいプロセスが持つものと古いプロセスが持っていたものを比べる。"""
-    key = lambda st: (sorted(json.dumps(c, sort_keys=True) for c in st["crons"]),
-                      sorted(json.dumps([m.get("command"), m.get("ws"), m.get("description")]) for m in st["monitors"]),
-                      (st["wakeup"] or {}).get("prompt"))
-    want = key(old)
-    n = len(old["crons"]) + len(old["monitors"]) + bool(old["wakeup"])
+    # 待つだけのループ: 古い側は動いていたもの、新しい側はこの起動で走らせたバックグラウンド Bash (すぐ終わることもある)
+    key = lambda st, bg: (sorted(json.dumps(c, sort_keys=True) for c in st["crons"]),
+                          sorted(json.dumps([m.get("command"), m.get("ws"), m.get("description")]) for m in st["monitors"]),
+                          (st["wakeup"] or {}).get("prompt"), sorted(b.get("command", "").strip() for b in bg))
+    want = key(old, [{"command": rearm_bash(b)} for b in old.get("polls", [])])
+    n = len(old["crons"]) + len(old["monitors"]) + bool(old["wakeup"]) + len(old.get("polls", []))
     t0 = time.time()
     end, busy_seen = t0 + wait_s, False
     while time.time() < end:
@@ -640,13 +854,15 @@ def check_rearm(p, old, wait_s=180):
             continue
         busy_seen |= ss[sid].get("status") == "busy"
         if ss[sid].get("status") in ("idle", "shell"):
-            got = key(session_state(transcript(sid), ss[sid].get("startedAt", 0)))
+            new = session_state(transcript(sid), ss[sid].get("startedAt", 0))
+            got = key(new, [b for b in new["bg"] if b.get("run_in_background") and poll_loop(b["command"])])  # (cd などは数えない)
             if got == want:
-                return f"re-created {n}/{n} loop/cron/monitor task(s)" if n else "told it its working dir"
+                return f"re-created {n}/{n} loop/cron/monitor/wait-loop task(s)" if n else "told it its working dir"
             if not busy_seen and time.time() - t0 < 30:
                 continue  # 作り直しのターンがまだ始まっていない (または 2 回の確認の間に終わった)
             return (f"NEEDS ATTENTION: re-created tasks differ (crons {len(got[0])}/{len(want[0])}, monitors "
-                    f"{len(got[1])}/{len(want[1])}, loop {'ok' if got[2] == want[2] else 'missing'})")
+                    f"{len(got[1])}/{len(want[1])}, loop {'ok' if got[2] == want[2] else 'missing'}, wait loops "
+                    f"{len(got[3])}/{len(want[3])})")
     return f"NEEDS ATTENTION: no answer to the re-arm request within {wait_s}s ({n} task(s) to re-create)"
 
 
@@ -923,8 +1139,63 @@ def selftest_state():
     assert exit_dialog_filter(rows[:2] + ["shell · npm run dev"] + rows[4:], st) == (None, "shell · npm run dev")
 
 
+def selftest_poll():
+    ok = ["until ssh -o ConnectTimeout=8 host1 'grep -q DONE ~/x 2>/dev/null'; do sleep 300; done; ssh host1 'cat ~/x'",
+          "until gh pr view 4327 -R o/r --json s --jq '[.s[]|select(.n==\"lint\")]|.[0]' | grep -qE 'SUCCESS|FAILURE'; do sleep 20; done",
+          "for r in 1 2; do until [ \"$(gh run view $r -R o/r --json jobs --jq '[.jobs[]|.status][0]' 2>/dev/null)\" = \"completed\" ]; do sleep 120; done; echo \"done $r\"; done",
+          "while python3 ~/.claude/skills/offload/fuq.py status 735 2>&1 | grep -q \"#735  *\\(queued\\|running\\)\"; do /bin/sleep 30; done",
+          "CS=c; until timeout 60 gh codespace ssh -c $CS -- 'kubectl -n p logs x 2>&1 | grep -q \"^== pile\"'; do sleep 30; done",
+          "python3 ~/.claude/skills/offload/fuq.py wait 729 2>&1 | tail -4",
+          "ssh h 'tail -n +1 -F ~/a.log' | grep -E --line-buffered \"a:|b|Traceback\"",
+          "until [ \"$(gh codespace ssh -c c -- 'kubectl get job j -o jsonpath=\"{.s}\"' 2>/dev/null)\" != \"\" ]; do sleep 300; done",
+          "s=; while sleep 300; do s=$(gh api graphql -f query='{r{p}}' --jq '.r|\"\\(.p)\"' 2>/dev/null); echo \"$s\" | grep -qE '^MERGED' && break; done",
+          "end=$(( $(date +%s) + 60 )); while [ $(date +%s) -lt $end ]; do sleep 5; done"]
+    bad = ["until false; do sleep 1; done; rm -rf ~/x",
+           "until ssh h 'test -f a'; do sleep 5; done; ssh h rm a",
+           "until ssh h 'test -f a'; do sleep 5; done; ssh h 'rm a'",
+           "while true; do echo x > out.log; sleep 5; done",
+           "until gh pr view 1 --json s; do sleep 5; done; gh pr merge 1",
+           "until gh api graphql -f query='mutation{x}'; do sleep 5; done",
+           "while sleep 5; do echo \"$(rm a)\"; done",
+           "while sleep 5; do kubectl delete pod x; done",
+           "caffeinate -i ./hold.sh 1 > w.log 2>&1",
+           "until ! pgrep x; do sleep 5; done; ./submit.sh",
+           "until timeout 60 gh codespace ssh -c c -- \"bash -lc 'bash ~/s.sh'\"; do sleep 5; done",
+           "while sleep 5; do find / -name x -delete; done",
+           "ssh h 'cd ~/s && ./empty.sh a'",
+           "for i in $(seq 1 9); do n=$(gh api graphql -f query='{q}' --jq '.n'); [ \"$n\" = 0 ] && break; sleep 60; done; gh pr merge 4 --admin",
+           "until ssh h 'test -f a'; do sleep 5; done; ssh h '~/.venv/bin/python -c \"print(1)\"'"]
+    for c in ok:
+        assert poll_loop(c), c
+    bad += ["while sleep 5; do \"./submit.sh\" --go; done", "while sleep 5; do $CMD; done",  # 12/14 レビューで見つかった穴
+            "while sleep 60; do gh codespace ssh -c c 'kubectl delete job x'; done", "gh codespace ssh -c c rm x; sleep 1",
+            "while sleep 5; do gh api repos/o/r/issues/1/comments -f body=hi; done", "while sleep 5; do gh api -XPUT repos/o/r/pulls/1/merge; done",
+            "while sleep 5; do gh api graphql -F query=@m.graphql; done", "while sleep 5; do gh api graphql -f query='mut''ation{x}'; done",
+            "until ssh h true; do sleep 5; done; sed -n '1e ./run.sh' f", "while sleep 5; do awk 'BEGIN{system(\"rm x\")}'; done",
+            "while sleep 5; do ssh -oProxyCommand=./run.sh h true; done", "while sleep 5; do ./x ]; done", "while sleep 5; do sort -o out in; done",
+            "while sleep 5; do kubectl cordon n get; done", "while sleep 5; do echo $'a\\'b'; ./x; done", "until false; do sleep 1; done; for ./run.sh"]
+    for c in bad:
+        assert not poll_loop(c), c
+    # 移す: 待つだけのループは exit ダイアログの shell 項目 (description) と結び付け、作り直す Bash として伝える
+    loop = {"command": ok[0], "description": "Wait for DONE", "run_in_background": True}
+    st = {"crons": [], "monitors": [], "wakeup": None, "monitor_cmds": [], "bg": [loop, {"command": "npm run dev", "description": "dev"}], "polls": [loop]}
+    w = lambda c: f"/bin/zsh -c source /x/shell-snapshots/s.sh && eval '{c}' < /dev/null && pwd -P >| /tmp/c-cwd"
+    esc = lambda c: c.replace("\n", "\\012").replace("'", "'\\''")
+    assert split_shells([w(esc(ok[0])), w("npm run dev")], st) == ([loop], [w("npm run dev")])
+    rows = ["Background work is running", "The following will stop when you exit:", "shell · Wait for DONE", "❯ 1. Exit and stop tasks", "3. Stay"]
+    lim, unk = exit_dialog_filter(rows, st)
+    assert unk is None and lim["polls"] == [loop]
+    assert '"run_in_background": true' in rearm_prompt(lim, "claude-c", "/w")
+    assert exit_dialog_filter(rows[:2] + ["shell · dev"] + rows[3:], st) == (None, "shell · dev")
+    other = "shell · Wait for DONE then merge"  # 名前の先頭が同じ別の shell は取り違えない。… で切られた表示は前方一致でよい
+    assert exit_dialog_filter(rows[:2] + [other] + rows[3:], st) == (None, other)
+    assert exit_dialog_filter(rows[:2] + ["shell · Wait for D…"] + rows[3:], st)[0]["polls"] == [loop]
+    assert rearm_bash({**loop, "_cwd": "/w/a b"}) == "cd '/w/a b' && " + loop["command"]
+
+
 def selftest():
     selftest_state()
+    selftest_poll()
     w = lambda c: f"/bin/zsh -c source /x/shell-snapshots/s.sh && eval '{c}' < /dev/null && pwd -P >| /tmp/c-cwd"
     mon = "x=$(kubectl get pods 2>/dev/null)\nwhile true; do echo 'a b'; sleep 5; done"
     shown = mon.replace("\n", "\\012").replace("'", "'\"'\"'")
