@@ -27,14 +27,14 @@ GPU クラスタ AMath には最小限で投げる。上から順に検討する
 
 ## 社外からラボ機を使う（全エージェント共通）
 
-akari-office の Wi-Fi の外にいるときは、ラボ機（euler・galois・strong-N・Jetson）に直接 ssh できない。Tailscale などのトンネルは社内規定で禁止なので、使わないし勧めない。
+akari-office の Wi-Fi の外では、会社公式の SSM プロキシ（Notion「リモートワークでオフィスのネットワークにアクセスする方法」）経由でラボ機（euler・galois・strong-N・Jetson）に ssh する。Tailscale などそれ以外のトンネルは社内規定で禁止なので、使わないし勧めない。
 
-- 社外かどうかは、galois（192.168.103.199）・euler（192.168.102.201）・strong-1（192.168.103.123）の 22 番ポートに 1 秒以内に届くかで判断する。どれにも届かなければ社外。
-- GPU を使うコマンドと長いコマンド（`# offload:long`）は、offload hook が自動で `~/.claude/skills/offload/fu-remote.sh` に回す。GitHub の非公開リポジトリ AKARI-Inc/fu-jobs を経由して、ゲートウェイ（galois・strong-1〜4）のどれかの runner が受け取り、空いているラボ機で動かす。galois が止まっていても残りのゲートウェイが受ける。手で投げるときは、リポジトリの中で `fu-remote.sh [--gpu] [--host H] [--detach] -- '<コマンド>'` を実行する。
-- 送られるのは git で管理している内容だけ。未コミットと未追跡のファイルは送られるが、`.gitignore` の対象（データや重み）は送られない。出力ファイルはラボ機に残る。ログはジョブが終わったときにまとめて表示される。
-- 社外で `ssh euler` や `scp` が失敗しても、繰り返さない。`fu-remote.sh` を使う。
-- 特定の機械で何かしたいとき（ログを見る、GPU やディスクを確かめる、ジョブを止める）は、`fu-remote.sh --host <機械> -- '<コマンド>'` で 1 回ずつ実行する。結果は 20〜40 秒後にまとめて返る。対話シェル、vim、`tmux attach`、GUI は社外では使えない。
-- 社外にいる間に、特定のラボ機そのものでやる必要がある作業（そのラボ機の設定の更新、dotfiles の pull など）は、`python3 ~/.claude/skills/offload/fuq.py office <機械> "<理由>" "<コマンド>"` で予約する。社内ネットワークに戻ると自動で実行され、結果はジョブキュー画面（http://127.0.0.1:8765/#officebox）の「Waiting for the office network」に出る。
+- プロキシは利用者が `~/.claude/skills/offload/ssm-proxy.sh` で張る（AWS ポータルの platform-nasproxy-local → SSMStartSession → アクセスキー の「オプション 1」をコピーしてから実行。鍵はクリップボードから読む）。`localhost:1080` に SOCKS5 が開き、`~/.ssh/config` の `Match` が 192.168.* への ssh・scp・rsync をそこに通す。
+- プロキシが動いている間は、社内と同じに扱ってよい。`ssh euler`、offload hook、ジョブキュー（:8765）、`# hosts:` もそのまま使える。
+- 社外かどうかは、galois（192.168.103.199）・euler（192.168.102.201）・strong-1（192.168.103.123）の 22 番ポートに、直接にもプロキシ経由でも届かないかで判断する（`hook.off_lan()`）。
+- 社外でプロキシが落ちていると、ラボ機には届かない。offload hook は GPU や長いジョブを止めて「プロキシを張って」と言う。そのときは利用者に `ssm-proxy.sh` の実行を頼み、ssh を繰り返さない。
+- Wi-Fi を切り替えるとセッションが切れる（`ssm-proxy.sh` は自動で張り直す）。鍵が切れたら新しい鍵をコピーして実行し直してもらう。
+- 社内に戻ったら特定のラボ機でやりたい作業は、`python3 ~/.claude/skills/offload/fuq.py office <機械> "<理由>" "<コマンド>"` で予約できる（ジョブキュー画面 http://127.0.0.1:8765/#officebox）。
 - AMath は codespace 経由で投げるので、社外でもそのまま使える。
 - 仕組みと既知の制限は offload スキルの SKILL.md にある。
 
