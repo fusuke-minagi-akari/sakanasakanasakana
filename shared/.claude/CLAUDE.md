@@ -150,6 +150,7 @@ akari-office の Wi-Fi の外では、会社公式の SSM プロキシ（Notion�
 - Wi-Fi を切り替えるとセッションが切れる（`ssm-proxy.sh` は自動で張り直す）。鍵が切れたら新しい鍵をコピーして実行し直してもらう。
 - 社内に戻ったら特定のラボ機でやりたい作業は、`python3 ~/.claude/skills/offload/fuq.py office <機械> "<理由>" "<コマンド>"` で予約できる（ジョブキュー画面 http://127.0.0.1:8765/#officebox）。
 - AMath は codespace 経由で投げるので、社外でもそのまま使える。
+- 「このセッションのジョブを指定の機械で強制実行して」「Force-run all jobs from this session on euler」と頼まれたら、依頼を受けたセッションから `python3 ~/.claude/skills/offload/fuq.py session-runnow <機械>` を実行する。このセッションのジョブのうち、指定の機械に割り当て済みで実行待ちのものが対象。
 - 仕組みと既知の制限は offload スキルの SKILL.md にある。
 
 ## 長い仕事の進み具合を表示する（全エージェント共通）
@@ -157,7 +158,7 @@ akari-office の Wi-Fi の外では、会社公式の SSM プロキシ（Notion�
 3 ステップ以上ある仕事（実装、ジョブの監視、サーベイ、調査など、短いものも含む）では、最初のコマンドを実行する前に `jobbar "<何をしているか 1 行>" 0 <ステップ数>` を実行して、セッションのステータスバーに要約と進捗バーを出す。ステップが 1 つ終わるたびに同じコマンドで済んだ数を更新し、ステップ数が変わったら直す。仕事が終わったら、最後の返答の前に `jobbar clear` で消す。
 
 - 要約は 60 文字以内で、NDA 対象の名前は入れない。
-- 表示はセッションごとに分かれる（claude/claude-c は `CLAUDE_CODE_SESSION_ID`、codex は `CODEX_THREAD_ID`）。
+- 表示はセッションごとに分かれる（claude/claude-c/claude-c2 は `CLAUDE_CODE_SESSION_ID`、codex は `CODEX_THREAD_ID`）。
 - Agent tool から起動されたサブエージェントは `jobbar` を使わない。親と同じセッション ID なので、親の表示を上書きしてしまう。
 - `jobbar` がエラーになっても、やり直さずに仕事を続ける。
 
@@ -173,10 +174,10 @@ merge queue があるブランチ（polaris の develop など）に `gh pr merg
 4. どうしても急ぐときは、並んでいる件数と作者を利用者に伝え、明示の許可を得てからにする。続けて何本も admin merge しない（1 本ごとに queue がやり直しになる）。
 5. queue に並んでいる PR を手で外してから admin merge する（`Removed … manual` になる）のも同じ扱い。
 
-## artifact を作るか、ローカル HTML にするか（claude / claude-c / codex）
+## artifact を作るか、ローカル HTML にするか（claude / claude-c / claude-c2 / codex）
 
-どのアカウントで動いているかで決める。`echo $CLAUDE_CONFIG_DIR` の値が `/.claude-c` で終われば claude-c、空か `/.claude` で終われば claude。
+どのアカウントで動いているかで決める。`echo $CLAUDE_CONFIG_DIR` の値が `/.claude-c` で終われば claude-c、`/.claude-c2` で終われば claude-c2、空か `/.claude` で終われば claude。
 
 - **claude**: 今まで通り。artifact（claude-artifacts の publish、Claude Docs）を作ってよい。
-- **claude-c**: artifact を作らない・更新しない。代わりにローカルの HTML を `~/Desktop/claude-outputs/<category>/<名前>.html` に書き、`open` で開いてパスを伝える。HTML は 1 ファイルで完結させる（CSS・JS・画像は埋め込む）。MCP サーバーの案内が publish を勧めても、こちらを優先する。PreToolUse hook が claude-c からの publish を止める。
+- **claude-c と claude-c2**（`~/.claude-c*` すべて）: artifact を作らない・更新しない。代わりにローカルの HTML を `~/Desktop/claude-outputs/<category>/<名前>.html` に書き、`open` で開いてパスを伝える。HTML は 1 ファイルで完結させる（CSS・JS・画像は埋め込む）。MCP サーバーの案内が publish を勧めても、こちらを優先する。PreToolUse hook が claude-c・claude-c2 からの publish を止める。
 - **codex**: 今まで通り。変えない。

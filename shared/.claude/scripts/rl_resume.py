@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""レート制限・使用量制限で止まった Claude（claude / claude-c）と Codex のセッションを、制限が戻ったあとに再開する。
+"""レート制限・使用量制限で止まった Claude（claude / claude-c / claude-c2 …）と Codex のセッションを、制限が戻ったあとに再開する。
 
 usage: rl_resume.py tick [--dry]   launchd（dev.fu.rl-resume）が 2 分ごとに呼ぶ。--dry: 何をするか表示するだけ
        rl_resume.py hook           Claude の StopFailure hook。失敗したセッションがどのアカウントで動いているかを記録する
@@ -135,7 +135,7 @@ def claude_acct(s, live):
     rec = hook_rec(s["id"])
     if rec.get("acct"):
         return rec["acct"]
-    for a in ("claude", "claude-c"):  # キャッシュ上のウィンドウが、このエラーの示す時刻に戻るアカウント
+    for a in ap.accounts():  # キャッシュ上のウィンドウが、このエラーの示す時刻に戻るアカウント
         for w in ((ap.load(a) or {}).get("rate_limits") or {}).values():
             if s["reset"] and abs((w.get("resets_at") or 0) - s["reset"]) <= 600:
                 return a
@@ -143,11 +143,7 @@ def claude_acct(s, live):
 
 
 def claude_env(acct):
-    env = dict(os.environ)
-    env.pop("CLAUDE_CONFIG_DIR", None)
-    if acct == "claude-c":
-        env["CLAUDE_CONFIG_DIR"] = f"{HOME}/.claude-c"
-    return env
+    return ap.acct_env(acct)
 
 
 def act_claude(s, dry):
@@ -168,7 +164,7 @@ def act_claude(s, dry):
             ap.sh("herdr", "pane", "run", p, NUDGE)
         return f"continued: pane {p} で続けた"
     cwd = s["cwd"] if os.path.isdir(s["cwd"]) else HOME
-    envp = f"CLAUDE_CONFIG_DIR={shlex.quote(HOME + '/.claude-c')}" if acct == "claude-c" else "env -u CLAUDE_CONFIG_DIR"
+    envp = ap.envp(acct)
     if not s["headless"]:
         if herdr_up():
             cmd = f"cd {shlex.quote(cwd)} && {envp} claude --resume {s['id']}"
@@ -434,7 +430,7 @@ def hook():
             return
         os.makedirs(ACCTS, exist_ok=True)
         jsave(f"{ACCTS}/{sid}.json", {
-            "acct": "claude-c" if os.environ.get("CLAUDE_CONFIG_DIR", "").rstrip("/").endswith("/.claude-c") else "claude",
+            "acct": ap.acct_of_dir(os.environ.get("CLAUDE_CONFIG_DIR")),
             "optout": os.environ.get("RL_RESUME") == "0", "args": os.environ.get("RL_RESUME_ARGS", "")})
     except Exception:
         pass  # hook が本来の処理を邪魔することは決してあってはならない

@@ -36,6 +36,7 @@ akari-office の Wi-Fi の外では、会社公式の SSM プロキシ（Notion�
 - Wi-Fi を切り替えるとセッションが切れる（`ssm-proxy.sh` は自動で張り直す）。鍵が切れたら新しい鍵をコピーして実行し直してもらう。
 - 社内に戻ったら特定のラボ機でやりたい作業は、`python3 ~/.claude/skills/offload/fuq.py office <機械> "<理由>" "<コマンド>"` で予約できる（ジョブキュー画面 http://127.0.0.1:8765/#officebox）。
 - AMath は codespace 経由で投げるので、社外でもそのまま使える。
+- 「このセッションのジョブを指定の機械で強制実行して」「Force-run all jobs from this session on euler」と頼まれたら、依頼を受けたセッションから `python3 ~/.claude/skills/offload/fuq.py session-runnow <機械>` を実行する。このセッションのジョブのうち、指定の機械に割り当て済みで実行待ちのものが対象。
 - 仕組みと既知の制限は offload スキルの SKILL.md にある。
 
 ## AMath の GPU を同僚に譲る（全エージェント共通）
@@ -47,7 +48,7 @@ akari-office の Wi-Fi の外では、会社公式の SSM プロキシ（Notion�
 3 ステップ以上ある仕事（実装、ジョブの監視、サーベイ、調査など、短いものも含む）では、最初のコマンドを実行する前に `jobbar "<何をしているか 1 行>" 0 <ステップ数>` を実行して、セッションのステータスバーに要約と進捗バーを出す。ステップが 1 つ終わるたびに同じコマンドで済んだ数を更新し、ステップ数が変わったら直す。仕事が終わったら、最後の返答の前に `jobbar clear` で消す。
 
 - 要約は 60 文字以内で、NDA 対象の名前は入れない。
-- 表示はセッションごとに分かれる（claude/claude-c は `CLAUDE_CODE_SESSION_ID`、codex は `CODEX_THREAD_ID`）。
+- 表示はセッションごとに分かれる（claude/claude-c/claude-c2 は `CLAUDE_CODE_SESSION_ID`、codex は `CODEX_THREAD_ID`）。
 - Agent tool から起動されたサブエージェントは `jobbar` を使わない。親と同じセッション ID なので、親の表示を上書きしてしまう。
 - `jobbar` がエラーになっても、やり直さずに仕事を続ける。
 
@@ -63,7 +64,7 @@ merge queue があるブランチ（polaris の develop など）に `gh pr merg
 4. どうしても急ぐときは、並んでいる件数と作者を利用者に伝え、明示の許可を得てからにする。続けて何本も admin merge しない（1 本ごとに queue がやり直しになる）。
 5. queue に並んでいる PR を手で外してから admin merge する（`Removed … manual` になる）のも同じ扱い。
 
-## artifact とローカル HTML（claude / claude-c / codex）
+## artifact とローカル HTML（claude / claude-c / claude-c2 / codex）
 
 - codex: 成果物の出し方は今まで通り。変えない。
-- claude（`~/.claude`）は artifact を作ってよい。claude-c（`~/.claude-c`）は artifact を作らず、`~/Desktop/claude-outputs/<category>/` にローカル HTML を書く。codex が claude / claude-c の session を引き継いだときも、codex 自身はこの区別に従わず、今まで通りに出す。
+- claude（`~/.claude`）は artifact を作ってよい。claude-c（`~/.claude-c`）と claude-c2（`~/.claude-c2`）は artifact を作らず、`~/Desktop/claude-outputs/<category>/` にローカル HTML を書く。codex が claude / claude-c / claude-c2 の session を引き継いだときも、codex 自身はこの区別に従わず、今まで通りに出す。

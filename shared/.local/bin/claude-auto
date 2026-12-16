@@ -1,0 +1,3 @@
+#!/bin/sh
+# start a new Claude session on whichever account has the most weekly headroom (see ~/.claude/scripts/acct_pick.py)
+exec python3 "$HOME/.claude/scripts/acct_pick.py" --run "$@"

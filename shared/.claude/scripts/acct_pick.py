@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
-"""Claude の仕事を、週の残り枠に応じて claude (a) と claude-c (c) のアカウントに振り分ける。Codex (x) は任意。
+"""Claude の仕事を、週の残り枠に応じて claude (a)・claude-c (c)・claude-c2 (c2) … のアカウントに振り分ける。Codex (x) は任意。
+アカウント = claude (~/.claude) と、ログイン済みの ~/.claude-c* すべて (claude-c.sh <名前> で作る)。
 
 usage: acct_pick.py                    表とおすすめを出す
-       acct_pick.py --best             文字だけ出す (a|c[|x])
+       acct_pick.py --best             文字だけ出す (a|c|c2…[|x])
        acct_pick.py --record ACCT      statusline 用。stdin の rate_limits を ACCT のキャッシュに混ぜ、"→swap-c" のヒントを出す
        acct_pick.py --codex ...        Codex も候補に入れる (table/--best/--swap/--run)
        acct_pick.py --swap ...         swap.py <best> を exec する (残りの引数はそのまま渡す)
-       acct_pick.py --run ...          一番よいアカウントで claude / claude-c を exec する (残りの引数はそのまま渡す)
-       acct_pick.py --move PANE claude|claude-c     herdr のペイン 1 つの Claude を移す (安全確認は同じ)
+       acct_pick.py --run ...          一番よいアカウントで claude / claude-c / claude-c2 … を exec する (残りの引数はそのまま渡す)
+       acct_pick.py --move PANE claude|claude-c|claude-c2…    herdr のペイン 1 つの Claude を移す (安全確認は同じ)
        acct_pick.py --balance [--apply] [--max N] [--wait HOURS] [--detach] [--only PANE,PANE]
                     ほかの Claude ウィンドウ (herdr のペイン) をアカウント間で移す計画を出す (dry run)、または実際に移す。
                     --wait: 続けて動き、ウィンドウが空いたら (ターン終了など) 移す。--detach: バックグラウンドで動く
@@ -29,7 +30,6 @@ import concurrent.futures, datetime, fcntl, glob, json, os, re, shlex, subproces
 HOME = os.path.expanduser("~")
 CACHE = f"{HOME}/.claude/cache/acct-usage"
 WEEK, FIVE_H = 7 * 86400, 5 * 3600
-LETTER = {"claude": "a", "claude-c": "c", "codex": "x"}
 MARGIN = 1.3  # 最良のスコアが今より 30% 高いときだけヒントを出す。ヒントがちらつかないようにするため
 # ウィンドウのターンが終わってからこれだけ経っている必要がある (先に利用者が読んだり答えたりできるように。テスト用に env で上書き可)
 IDLE_S = int(os.environ.get("ACCT_PICK_IDLE_S", 90))
@@ -38,6 +38,42 @@ PER_PASS = 3
 # プロセスが生きている間は消えない理由。--wait はこれらのウィンドウを待たない
 PERMANENT = ("this window", "not in a herdr pane", "open in more than one", "not started from", "launch args",
              "transcript not found", "used ", "published/watches")
+
+
+def accounts():
+    """この機械の Claude アカウント: claude と、ログイン済みの ~/.claude-c* (claude-c, claude-c2, ...)。"""
+    out = ["claude"]
+    for d in sorted(glob.glob(f"{HOME}/.claude-c*")):
+        try:
+            if os.path.isdir(d) and json.load(open(f"{d}/.claude.json"))["oauthAccount"]["emailAddress"]:
+                out.append(os.path.basename(d)[1:])
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+    return out
+
+
+def acct_of_dir(cfg):
+    """CLAUDE_CONFIG_DIR の値 -> アカウント名。~/.claude-c* 以外 (空・~/.claude) は claude。"""
+    cfg = (cfg or "").rstrip("/")
+    return os.path.basename(cfg)[1:] if os.path.dirname(cfg) == HOME and os.path.basename(cfg).startswith(".claude-c") else "claude"
+
+
+def letter(acct):
+    """swap-<letter> の文字: claude -> a, codex -> x, claude-c -> c, claude-c2 -> c2。"""
+    return {"claude": "a", "codex": "x"}.get(acct) or acct.removeprefix("claude-")
+
+
+def acct_env(acct, env=None):
+    env = dict(os.environ if env is None else env)
+    env.pop("CLAUDE_CONFIG_DIR", None)
+    if acct != "claude":
+        env["CLAUDE_CONFIG_DIR"] = f"{HOME}/.{acct}"
+    return env
+
+
+def envp(acct):
+    """シェルのコマンドでそのアカウントとして claude を動かす接頭辞。"""
+    return f"CLAUDE_CONFIG_DIR={shlex.quote(f'{HOME}/.{acct}')}" if acct != "claude" else "env -u CLAUDE_CONFIG_DIR"
 
 
 def window(used, resets_at, length, now):
@@ -130,7 +166,7 @@ def score(r):
 
 def rank(with_codex, now=None):
     now = now or time.time()
-    rows = {"claude": claude("claude", now), "claude-c": claude("claude-c", now)}
+    rows = {a: claude(a, now) for a in accounts()}
     if with_codex:
         rows["codex"] = codex(now)
     return sorted(((n, r, score(r)) for n, r in rows.items()), key=lambda s: -s[2])
@@ -174,7 +210,8 @@ def herdr(*args):
 
 def env_acct(pid):
     env = sh("ps", "eww", "-o", "command=", "-p", str(pid)).stdout
-    return "claude-c" if re.search(rf"(^|\s)CLAUDE_CONFIG_DIR={re.escape(HOME)}/\.claude-c/?(\s|$)", env) else "claude"
+    m = re.search(r"(?:^|\s)CLAUDE_CONFIG_DIR=(\S*)", env)
+    return acct_of_dir(m.group(1) if m else "")
 
 
 def alive(pid):
@@ -728,7 +765,7 @@ def move(s, pane, to):
         return _move(s, pane, to)
     except Exception as e:  # 落ちずに報告する。ペインがもう shell に戻っているかもしれない
         return (f"FAILED ({type(e).__name__}: {e}); if pane {pane['pane_id']} is at a shell, resume by hand: "
-                f"cd {shlex.quote(s['cwd'])} && {'claude-c' if to == 'claude-c' else 'claude'} --resume {s['sessionId']}")
+                f"cd {shlex.quote(s['cwd'])} && {to} --resume {s['sessionId']}")
 
 
 def _move(s, pane, to):
@@ -801,9 +838,8 @@ def _move(s, pane, to):
             break
         time.sleep(0.5)
     else:
-        return f"NEEDS ATTENTION: claude exited but the shell didn't get the terminal back; resume by hand: claude{'-c' if to == 'claude-c' else ''} --resume {sid}"
-    envp = f"CLAUDE_CONFIG_DIR={shlex.quote(HOME + '/.claude-c')}" if to == "claude-c" else "env -u CLAUDE_CONFIG_DIR"
-    cmd = f"cd {shlex.quote(s['cwd'])} && {envp} claude {' '.join(map(shlex.quote, args))} --resume {sid}"
+        return f"NEEDS ATTENTION: claude exited but the shell didn't get the terminal back; resume by hand: {to} --resume {sid}"
+    cmd = f"cd {shlex.quote(s['cwd'])} && {envp(to)} claude {' '.join(map(shlex.quote, args))} --resume {sid}"
     time.sleep(1)
     sh("herdr", "pane", "run", p, cmd)
     res = finish(p, to, cmd)
@@ -929,19 +965,20 @@ def plan(only=None):
     total_sc = sum(scored.values())
     sessions = live_sessions()
     panes = pane_sessions(sessions)
-    count = {"claude": 0, "claude-c": 0}
+    count = dict.fromkeys(scored, 0)
     for s in sessions.values():
-        count[s["acct"]] += 1
+        if s["acct"] in count:  # ログアウトしたアカウントのウィンドウは数えない
+            count[s["acct"]] += 1
     n = sum(count.values())
     if not n or not total_sc:
-        return "nothing to balance (no live sessions, or both accounts exhausted)"
+        return "nothing to balance (no live sessions, or all accounts exhausted)"
     want = {a: round(n * scored[a] / total_sc) for a in count}
-    head = (f"windows now: claude {count['claude']}, claude-c {count['claude-c']}  ->  target: claude {want['claude']}, "
-            f"claude-c {want['claude-c']}  (scores {scored['claude']:.1f} / {scored['claude-c']:.1f})")
-    src = max(count, key=lambda a: count[a] - want[a])
-    dst = "claude-c" if src == "claude" else "claude"
-    need = count[src] - want[src]
-    if need <= 1:  # 目標との差が 1 ウィンドウ以内ならそのままにする (行ったり来たりさせない)
+    head = (f"windows now: {', '.join(f'{a} {count[a]}' for a in count)}  ->  target: {', '.join(f'{a} {want[a]}' for a in count)}"
+            f"  (scores {' / '.join(f'{scored[a]:.1f}' for a in count)})")
+    src = max(count, key=lambda a: count[a] - want[a])  # 一番多すぎるアカウントから、一番足りないアカウントへ
+    dst = min(count, key=lambda a: count[a] - want[a])
+    need = min(count[src] - want[src], max(want[dst] - count[dst], 1))
+    if count[src] - want[src] <= 1:  # 目標との差が 1 ウィンドウ以内ならそのままにする (行ったり来たりさせない)
         return head + "\nalready balanced"
     me = os.environ.get("CLAUDE_CODE_SESSION_ID")
     dup = {}
@@ -994,7 +1031,7 @@ def balance(apply, cap=None, wait_h=0, only=None):
             print(time.strftime("%H:%M:%S"), r, flush=True)
             return
         head, src, dst, need, cands, skipped = r
-        if direction and direction != (src, dst):
+        if direction and (dst == direction[0] or src == direction[1]):  # 行き先が別のアカウントに変わるのはよい。戻すのはだめ
             print(time.strftime("%H:%M:%S"), f"target flipped to {src} -> {dst} (usage changed); stopping instead of moving windows back", flush=True)
             return
         cands = [c for c in cands if c[1]["pane_id"] not in touched]  # 1 回の実行で各ウィンドウは 1 回だけ試す
@@ -1047,9 +1084,9 @@ def main():
         scored = rank(False)
         cur = dict((n, s) for n, _, s in scored).get(acct, 0.0)
         if scored[0][0] != acct and scored[0][1] is not None and scored[0][2] > cur * MARGIN:
-            print(f"→swap-{LETTER[scored[0][0]]}")
+            print(f"→swap-{letter(scored[0][0])}")
         return
-    if args[:1] == ["--move"] and len(args) == 3 and args[2] in ("claude", "claude-c"):  # ペイン 1 つだけ。テストなどに使う
+    if args[:1] == ["--move"] and len(args) == 3 and args[2] in accounts():  # ペイン 1 つだけ。テストなどに使う
         sessions = live_sessions()
         sid, pane = next(((k, a) for k, a in pane_sessions(sessions).items() if a["pane_id"] == args[1]), (None, None))
         s = sessions.get(sid)
@@ -1090,18 +1127,14 @@ def main():
     if not args:
         table(scored)
     elif args[0] == "--best":
-        print(LETTER[best])
+        print(letter(best))
     elif args[0] == "--swap":
-        os.execvp("python3", ["python3", f"{HOME}/.claude/scripts/swap.py", LETTER[best], *args[1:]])
+        os.execvp("python3", ["python3", f"{HOME}/.claude/scripts/swap.py", letter(best), *args[1:]])
     elif args[0] == "--run":
         if best == "codex":
             os.execvp("codex", ["codex", *args[1:]])
-        env = dict(os.environ)
-        env.pop("CLAUDE_CONFIG_DIR", None)
-        if best == "claude-c":
-            env["CLAUDE_CONFIG_DIR"] = f"{HOME}/.claude-c"
         print(f"starting on {best}", file=sys.stderr)
-        os.execvpe("claude", ["claude", *args[1:]], env)
+        os.execvpe("claude", ["claude", *args[1:]], acct_env(best))
     else:
         sys.exit(__doc__)
 
@@ -1218,6 +1251,10 @@ def selftest():
     global CACHE
     import tempfile
     CACHE = tempfile.mkdtemp()
+    assert acct_of_dir(f"{HOME}/.claude-c2/") == "claude-c2" and acct_of_dir(f"{HOME}/.claude-c") == "claude-c"
+    assert acct_of_dir("") == acct_of_dir(f"{HOME}/.claude") == acct_of_dir(f"{HOME}/.claude-personal") == "claude"
+    assert [letter(a) for a in ("claude", "claude-c", "claude-c2", "codex")] == ["a", "c", "c2", "x"]
+    assert envp("claude-c2").endswith("/.claude-c2") and acct_env("claude-c2", {})["CLAUDE_CONFIG_DIR"].endswith("/.claude-c2")
     record("claude", {"rate_limits": {"five_hour": {"used_percentage": 9, "resets_at": time.time() + 99 * 3600}}})
     assert load("claude") is None  # ありえない先のリセットは無視する
     print("selftest ok")

@@ -17,8 +17,14 @@ if [ -f "$BADGE" ]; then
   [ -n "$out" ] && parts+=("$out")
 fi
 
-# account marker — only shown on the backup account (claude-c / swap-c)
-[ "${CLAUDE_CONFIG_DIR:-}" = "$HOME/.claude-c" ] && parts+=("[acct-c]")
+# account marker — only shown on the backup accounts (~/.claude-c -> [acct-c], ~/.claude-c2 -> [acct-c2])
+ACCT=claude
+CFG=${CLAUDE_CONFIG_DIR:-}; CFG=${CFG%/}
+case "$CFG" in "$HOME"/.claude-c*) ACCT=${CFG##*/.}; parts+=("[acct-${ACCT#claude-}]");; esac
+
+# cache this account's rate limits for acct_pick.py (swap-auto / claude-auto / /balance) + "→swap-c" hint
+hint=$(printf '%s' "$INPUT" | python3 "$HOME/.claude/scripts/acct_pick.py" --record "$ACCT" 2>/dev/null)
+[ -n "$hint" ] && parts+=("$hint")
 
 if [ -f "$HERE/ratelimit.sh" ]; then
   out=$(printf '%s' "$INPUT" | bash "$HERE/ratelimit.sh" 2>/dev/null)

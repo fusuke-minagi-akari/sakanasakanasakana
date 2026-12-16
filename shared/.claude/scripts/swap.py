@@ -1,18 +1,22 @@
 #!/usr/bin/env python3
-"""Pick any Claude/Codex session and continue it on a|c (Claude accounts) or x (Codex).
+"""Pick any Claude/Codex session and continue it on a|c|c2… (Claude accounts: claude, claude-c, claude-c2…) or x (Codex).
 
-usage: swap.py a|c|x [extra args for the target CLI]   (aliases: swap-a, swap-c, swap-x)
+usage: swap.py a|c|c2|x [extra args for the target CLI]   (aliases: swap-a, swap-c, swap-c2, swap-x)
   claude -> claude : real `claude --resume` (shared transcripts, see claude-c.sh)
   codex  -> codex  : real `codex resume`
   cross-tool       : transcript rendered to ~/.claude/handoffs/<tool>-<id>.md, target started with a prompt to read it
 
 The list covers every session, newest first, 20 per page. Names are each tool's automatic title
-(Claude aiTitle, Codex thread_name), else the first user message. "last ran in" is claude / claude-c / codex:
+(Claude aiTitle, Codex thread_name), else the first user message. "last ran in" is claude / claude-c / claude-c2 / codex:
 the running process's account for open sessions, else the transcript's last accountUuid.
 At the prompt: number = open, Enter = next page, words = search title/folder/account ("/3396" for numbers),
 * = all, q = quit. ● = still open in another Claude window; resuming it directly asks first.
 """
-import glob, json, mmap, os, shutil, subprocess, sys, time, unicodedata
+import glob, json, mmap, os, re, shutil, subprocess, sys, time, unicodedata
+
+sys.dont_write_bytecode = True  # this dir is the dotfiles checkout; a .pyc would get linked into $HOME by install.sh
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import acct_pick as ap  # one place that knows the account list (claude + ~/.claude-c*)
 
 HOME = os.path.expanduser("~")
 HANDOFFS = f"{HOME}/.claude/handoffs"
@@ -37,7 +41,8 @@ def noise(text):
 def claude_accounts():
     """accountUuid -> the command that runs that account."""
     names = {}
-    for cmd, f in (("claude", f"{HOME}/.claude.json"), ("claude-c", f"{HOME}/.claude-c/.claude.json")):
+    for cmd in ap.accounts():
+        f = f"{HOME}/.claude.json" if cmd == "claude" else f"{HOME}/.{cmd}/.claude.json"
         try:
             names[json.load(open(f))["oauthAccount"]["accountUuid"]] = cmd
         except (OSError, ValueError, KeyError, TypeError):
@@ -117,7 +122,8 @@ def live_claude_ids():
             env = open(f"/proc/{d['pid']}/environ", "rb").read().decode(errors="replace")
         except OSError:  # macOS: no /proc
             env = subprocess.run(["ps", "eww", "-o", "command=", "-p", str(d["pid"])], capture_output=True, text=True).stdout
-        ids[d["sessionId"]] = "claude-c" if f"CLAUDE_CONFIG_DIR={HOME}/.claude-c" in env else "claude"
+        m = re.search(r"(?:^|\s|\0)CLAUDE_CONFIG_DIR=([^\s\0]*)", env)
+        ids[d["sessionId"]] = ap.acct_of_dir(m.group(1) if m else "")
     return ids
 
 
@@ -155,7 +161,6 @@ def codex_render(path):
 
 COLOR = sys.stdout.isatty() and "NO_COLOR" not in os.environ
 PAGE = 20
-TARGETS = {"a": "Claude (account a)", "c": "Claude (account c)", "x": "Codex"}
 
 
 def paint(code, text):
@@ -188,8 +193,9 @@ def main():
     extra = sys.argv[2:]
     if target == "b":  # old swap-c alias
         target = "c"
-    if target not in ("a", "c", "x"):
-        sys.exit("usage: swap a|c|x")
+    targets = {ap.letter(a): a for a in ap.accounts()} | {"x": "codex"}  # a -> claude, c -> claude-c, c2 -> claude-c2
+    if target not in targets:
+        sys.exit(f"usage: swap {'|'.join(targets)}  (a Claude account must be logged in to be listed)")
 
     files = [(p, "claude") for p in glob.glob(f"{HOME}/.claude/projects/*/*.jsonl")]
     files += [(p, "codex") for p in glob.glob(f"{HOME}/.codex/sessions/*/*/*/*.jsonl")]
@@ -223,7 +229,7 @@ def main():
         for i in range(first, min(first + PAGE, len(view))):
             p, kind, cwd, sid, title, mtime, label = view[i]
             live_mark = paint("32", "●") if sid in live else " "
-            tool = paint({"claude": "38;5;208", "claude-c": "35", "codex": "36"}.get(label, "2"), f"{label:<11}")
+            tool = paint({"claude": "38;5;208", "claude-c": "35", "claude-c2": "34", "codex": "36"}.get(label, "2"), f"{label:<11}")
             where = "" if cwd == HOME else "  " + cwd.replace(HOME, "~")
             room = cols - 35
             name = fit(title, max(room - min(len(where), room // 3), 20))  # the title wins over the folder
@@ -233,7 +239,7 @@ def main():
                          + ("  ·  ● = open in another Claude window" if any(r[3] in live for r in view) else "")
                          + ("  ·  (?) = account not recorded (older Claude)" if any(r[6] == "claude (?)" for r in view) else "")))
 
-    print(paint("1", f"Continue a session in {TARGETS[target]}"))
+    print(paint("1", f"Continue a session in {'Codex' if target == 'x' else f'Claude (account {target}: {targets[target]})'}"))
     print(paint("2", f"   #  {'last active':<11}   {'last ran in':<11} session"))
     view, first = rows, 0
     show(view, first)
@@ -276,10 +282,7 @@ def main():
         if ok.strip().lower() != "y":
             sys.exit(1)
 
-    env = os.environ.copy()
-    env.pop("CLAUDE_CONFIG_DIR", None)
-    if target == "c":
-        env["CLAUDE_CONFIG_DIR"] = f"{HOME}/.claude-c"
+    env = ap.acct_env(targets[target]) if target != "x" else {k: v for k, v in os.environ.items() if k != "CLAUDE_CONFIG_DIR"}
 
     tool = "codex" if target == "x" else "claude"
     if not shutil.which(tool):

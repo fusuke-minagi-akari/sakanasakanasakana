@@ -161,7 +161,7 @@ check(r.due(head, {"tries": 1, "last": RESET}, 0) == RESET + 900, "1 回試し�
 check(r.due(head, {"tries": 7, "last": RESET}, 0) == RESET + 4 * 3600, "backoff の上限は 4 時間")
 
 # ---------- hook ----------
-for env, rec_sid, want in ((f"{TMP}/.claude-c/", sid(20), "claude-c"), ("", sid(21), "claude")):
+for env, rec_sid, want in ((f"{TMP}/.claude-c/", sid(20), "claude-c"), ("", sid(21), "claude"), (f"{TMP}/.claude-c2", sid(22), "claude-c2")):
     os.environ["CLAUDE_CONFIG_DIR"] = env
     os.environ["RL_RESUME"] = "0" if rec_sid == sid(21) else ""
     sys.stdin = io.StringIO(json.dumps({"session_id": rec_sid}))
@@ -171,7 +171,7 @@ for env, rec_sid, want in ((f"{TMP}/.claude-c/", sid(20), "claude-c"), ("", sid(
 for bad in ("../../etc/passwd", "not json"):
     sys.stdin = io.StringIO(bad if bad == "not json" else json.dumps({"session_id": bad}))
     r.hook()  # 例外を出してはいけない
-check(sorted(os.listdir(r.ACCTS)) == sorted(f"{x}.json" for x in (sid(20), sid(21))), "hook への不正な入力では何も書かない")
+check(sorted(os.listdir(r.ACCTS)) == sorted(f"{x}.json" for x in (sid(20), sid(21), sid(22))), "hook への不正な入力では何も書かない")
 os.environ.pop("CLAUDE_CONFIG_DIR"); os.environ.pop("RL_RESUME")
 
 # ---------- tick: 動作をスタブにした状態遷移 ----------
