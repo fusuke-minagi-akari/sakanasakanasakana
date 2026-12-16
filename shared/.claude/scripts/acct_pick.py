@@ -872,12 +872,17 @@ def copy_jobbar(old_sid, p):
         shutil.copy(f"{d}/{old_sid}.json", f"{d}/{new}.json")
 
 
+def strip_cd(c):
+    """先頭の "cd <dir> && " を外す。移したセッションは先に cd するので、作り直すときにそれを省くことがある。"""
+    return re.sub(r"^(?:cd\s+(?:'[^']*'|\S+)\s*&&\s*)+", "", c.strip())
+
+
 def check_rearm(p, old, wait_s=180):
     """作り直しのターンが終わるのを待ち、新しいプロセスが持つものと古いプロセスが持っていたものを比べる。"""
     # 待つだけのループ: 古い側は動いていたもの、新しい側はこの起動で走らせたバックグラウンド Bash (すぐ終わることもある)
     key = lambda st, bg: (sorted(json.dumps(c, sort_keys=True) for c in st["crons"]),
                           sorted(json.dumps([m.get("command"), m.get("ws"), m.get("description")]) for m in st["monitors"]),
-                          (st["wakeup"] or {}).get("prompt"), sorted(b.get("command", "").strip() for b in bg))
+                          (st["wakeup"] or {}).get("prompt"), sorted(strip_cd(b.get("command", "")) for b in bg))
     want = key(old, [{"command": rearm_bash(b)} for b in old.get("polls", [])])
     n = len(old["crons"]) + len(old["monitors"]) + bool(old["wakeup"]) + len(old.get("polls", []))
     t0 = time.time()
@@ -975,11 +980,12 @@ def plan(only=None):
     want = {a: round(n * scored[a] / total_sc) for a in count}
     head = (f"windows now: {', '.join(f'{a} {count[a]}' for a in count)}  ->  target: {', '.join(f'{a} {want[a]}' for a in count)}"
             f"  (scores {' / '.join(f'{scored[a]:.1f}' for a in count)})")
-    src = max(count, key=lambda a: count[a] - want[a])  # 一番多すぎるアカウントから、一番足りないアカウントへ
-    dst = min(count, key=lambda a: count[a] - want[a])
-    need = min(count[src] - want[src], max(want[dst] - count[dst], 1))
-    if count[src] - want[src] <= 1:  # 目標との差が 1 ウィンドウ以内ならそのままにする (行ったり来たりさせない)
+    dst = min(count, key=lambda a: count[a] - want[a])  # 一番足りないアカウントへ
+    # 多すぎるアカウントすべてから移す。1 つだけだと、そこのウィンドウが全部忙しいとき他のアカウントの空いたウィンドウを移せない
+    src = {a: count[a] - want[a] for a in sorted(count, key=lambda a: want[a] - count[a]) if a != dst and count[a] - want[a] > 1}
+    if not src:  # 目標との差が 1 ウィンドウ以内ならそのままにする (行ったり来たりさせない)
         return head + "\nalready balanced"
+    need = min(sum(src.values()), max(want[dst] - count[dst], 1))
     me = os.environ.get("CLAUDE_CODE_SESSION_ID")
     dup = {}
     for f in glob.glob(f"{HOME}/.claude/sessions/*.json"):
@@ -992,7 +998,7 @@ def plan(only=None):
     cands, skipped = [], []
     # 最近動いたものから先に。実際にアカウントの枠を使っているのはそういうウィンドウだから
     for sid, s in sorted(sessions.items(), key=lambda kv: -kv[1].get("statusUpdatedAt", 0)):
-        if s["acct"] != src:
+        if s["acct"] not in src:
             continue
         pane = panes.get(sid)
         if only and (pane or {}).get("pane_id") not in only:
@@ -1031,15 +1037,19 @@ def balance(apply, cap=None, wait_h=0, only=None):
             print(time.strftime("%H:%M:%S"), r, flush=True)
             return
         head, src, dst, need, cands, skipped = r
-        if direction and (dst == direction[0] or src == direction[1]):  # 行き先が別のアカウントに変わるのはよい。戻すのはだめ
-            print(time.strftime("%H:%M:%S"), f"target flipped to {src} -> {dst} (usage changed); stopping instead of moving windows back", flush=True)
+        if direction and (dst in direction[0] or direction[1] in src):  # 行き先が別のアカウントに変わるのはよい。戻すのはだめ
+            print(time.strftime("%H:%M:%S"), f"target flipped to {'+'.join(src)} -> {dst} (usage changed); stopping instead of moving windows back", flush=True)
             return
         cands = [c for c in cands if c[1]["pane_id"] not in touched]  # 1 回の実行で各ウィンドウは 1 回だけ試す
-        pick = cands[:min(need, PER_PASS, cap - moved) if cap else min(need, PER_PASS)]
+        left, pick, lim = dict(src), [], min(need, PER_PASS, cap - moved) if cap else min(need, PER_PASS)
+        for c in cands:  # 各アカウントから、目標を下回らない数だけ
+            if len(pick) < lim and left[c[0]["acct"]] > 0:
+                left[c[0]["acct"]] -= 1
+                pick.append(c)
         waiting = [x for x in skipped if not x[2].startswith(PERMANENT)]
         if first or pick:
             print(time.strftime("%H:%M:%S"), head)
-            print(f"move {len(pick)} of {need} wanted: {src} -> {dst}")
+            print(f"move {len(pick)} of {need} wanted: {'+'.join(src)} -> {dst}")
             for s, p, _ in pick:
                 print("  ", label(s, p))
         if first:
