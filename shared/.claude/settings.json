@@ -276,6 +276,7 @@
   "tui": "fullscreen",
   "skipDangerousModePermissionPrompt": true,
   "skipWorkflowUsageWarning": true,
+  "skipAutoPermissionPrompt": true,
   "theme": "dark-ansi",
   "idleCompaction": false,
   "switchModelsOnFlag": true,
