@@ -109,11 +109,13 @@
       "Bash(curl *--upload-file*)",
       "Bash(curl *| sh*)",
       "Bash(curl *| bash*)",
-      "Bash(gh pr create*)",
       "Bash(gh issue create*)",
       "Bash(sudo*)"
     ],
-    "defaultMode": "bypassPermissions"
+    "defaultMode": "bypassPermissions",
+    "ask": [
+      "Bash(gh pr create*)"
+    ]
   },
   "model": "opus",
   "hooks": {
@@ -187,6 +189,16 @@
           {
             "type": "command",
             "command": "case \"${CLAUDE_CONFIG_DIR%/}\" in \"$HOME\"/.claude-c*) echo 'claude-c / claude-c2 では artifact を作らない。~/Desktop/claude-outputs/<category>/ にローカル HTML を書いて open する（CLAUDE.md 参照）' >&2; exit 2;; esac; exit 0",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"$HOME/.claude/hooks/ask-gh-pr-create.py\"",
             "timeout": 5
           }
         ]

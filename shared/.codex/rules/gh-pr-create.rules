@@ -1,0 +1,3 @@
+# gh pr create may run, but always asks the user first.
+# Needs approval_policy != "never" in ~/.codex/config.toml (install.sh sets on-request).
+prefix_rule(pattern=["gh", "pr", "create"], decision="prompt")

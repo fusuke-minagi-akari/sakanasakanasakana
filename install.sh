@@ -144,6 +144,12 @@ else
   run "mkdir -p '$HOME/.codex' && printf '\n[tui]\n%s\n' '$CODEX_STATUS' >> '$CODEX_CFG'"
 fi
 
+# Codex never prompts under approval_policy "never", so prompt rules (gh pr create) would
+# just be refused. on-request keeps full access but lets those rules ask.
+if grep -q '^approval_policy = "never"' "$CODEX_CFG" 2>/dev/null; then
+  run "sed -i.bak 's/^approval_policy = \"never\"/approval_policy = \"on-request\"/' '$CODEX_CFG'"
+fi
+
 # --- render + (re)load every launchd plist on macOS ---
 if [ "$OS" = macos ]; then
   for TMPL in "$REPO"/macos/Library/LaunchAgents/*.plist.tmpl; do
