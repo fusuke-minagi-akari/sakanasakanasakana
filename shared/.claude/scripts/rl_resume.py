@@ -13,11 +13,11 @@ usage: rl_resume.py tick [--dry]   launchd（dev.fu.rl-resume）が 2 分ごと�
           リセット時刻は、100% に達した rate_limits ウィンドウのうち最新のもの。分からなければ backoff。
 リセット + 猶予を過ぎたら、次のようにする（Claude 自身の「<reset> に自動で続ける」が先に動けるよう 5 分待つ）。
   herdr の pane で対話中、プロンプトが空、フォーカスなし -> そこに "continue" と打つ
-  プロセスが無い、対話型        -> herdr に新しいタブを開いてセッションを再開し、"continue" を送る
-                                  （herdr サーバーが無ければ headless の `-p --resume`）
+  プロセスが無い、対話型        -> 何もしない。新しいタブは開かない（12/22 利用者指示）。30 分たったら 1 回だけ知らせる。
+                                  自分で開き直せば、次の tick からまた続ける
   プロセスが無い、headless（-p / codex exec） -> `claude -p --resume <id> continue` / `codex exec resume <id> continue`
 headless の実行は、RL_RESUME=0 で起動されていなければ再実行する（再実行に足すフラグは RL_RESUME_ARGS）。
-各セッションは backoff（15 分から倍々、上限 4 時間）をはさんで、連続 MAX_TRIES 回まで、エラーから HORIZON 以内に
+各セッションは RETRY（30 分）おきに、連続 MAX_TRIES 回まで、エラーから HORIZON 以内に
 限ってやり直す。ターンが 1 回成功すれば記録は消える。1 回の実行で動くのは PER_TICK 件まで（再開のたびに context
 全体を読み直すため）。ずっと除外するには、SKIP_FILE にセッション id か、ディレクトリ配下をまとめて外す
 `cwd:<path>` の行を書く（hook の無い `codex exec` を外す方法はこれしかない）。
@@ -34,10 +34,10 @@ STATE, ACCTS, LOG, SKIP_FILE = f"{DIR}/state.json", f"{DIR}/hook", f"{DIR}/log",
 SCAN_CACHE = f"{DIR}/scan-cache-v3.json"  # キャッシュする項目を変えたら番号を上げる
 HORIZON = 8 * 86400      # 週の制限は、かかってから最大 7 日後に戻る
 GRACE_LIVE, GRACE = 300, 60
-MAX_TRIES, PER_TICK = 8, 3
+RETRY = 1800             # 失敗したら 30 分おきにやり直す
+MAX_TRIES, PER_TICK = 48, 3  # 48 回 = 約 1 日
 NUDGE = "continue"
 CLAUDE_ERRORS = ("rate_limit",)
-AUTO_ARMED = re.compile(r"[Cc]ontinu\w* automatically")  # Claude 自身の待機が仕掛けてある（「…at 5:50pm」/「…in 3h」）
 CODEX_ERRORS = re.compile(r"usage_limit|rate_limit|quota|overload|capacity", re.I)
 
 
@@ -163,17 +163,9 @@ def act_claude(s, dry):
         if not dry:
             ap.sh("herdr", "pane", "run", p, NUDGE)
         return f"continued: pane {p} で続けた"
+    if not s["headless"]:  # wait なので試行に数えない。開き直されたら、そのまま続けられる
+        return f"wait: ウィンドウが閉じている。続けるなら開き直す: claude --resume {s['id']}"
     cwd = s["cwd"] if os.path.isdir(s["cwd"]) else HOME
-    envp = ap.envp(acct)
-    if not s["headless"]:
-        if herdr_up():
-            cmd = f"cd {shlex.quote(cwd)} && {envp} claude --resume {s['id']}"
-            if dry:
-                return f"would: herdr のタブを開く: {cmd}"
-            return revive_in_tab(cmd, cwd, lambda p: ap.finish(p, acct, cmd))
-        if s["now"] < max(s["due"], BOOT) + 1800:
-            return "wait: herdr が動いていない（再起動の直後なら、まだ起動中かもしれない）"
-        # 30 分たっても herdr が無い。何もしないよりは headless で仕事を進める
     rec = hook_rec(s["id"])
     if rec.get("optout"):  # RL_RESUME=0 で起動された。呼び出し元が自分でやり直す
         return f"NOTICE: headless の実行が制限で止まった。RL_RESUME=0 で起動されたので再実行しない"
@@ -234,16 +226,11 @@ def act_codex(s, dry):
         return f"continued: codex の pane {a['pane_id']} で続けた"
     if hit or panes or codex_tui_in(cwd):
         return f"NEEDS ATTENTION: codex セッション {s['id'][:8]}（{cwd}）が制限で止まった。どの codex ウィンドウか分からない。そこで '{NUDGE}' と打つか、次を実行する: codex resume {s['id']}"
-    if not herdr_up():
-        return f"NEEDS ATTENTION: codex セッション {s['id'][:8]} が制限で止まり、herdr が動いていない。次を実行する: cd {shlex.quote(cwd)} && codex resume {s['id']}"
-    cmd = f"cd {shlex.quote(cwd)} && codex resume {s['id']}"
-    if dry:
-        return f"would: herdr のタブを開く: {cmd}"
-    return revive_in_tab(cmd, cwd, codex_ready)
+    return f"wait: codex のウィンドウが閉じている。続けるなら開き直す: codex resume {s['id']}"
 
 
 def codex_tui_in(cwd):
-    """この cwd で動いている codex TUI がどこかにあるか（herdr の外も含む）。あれば同じスレッドに 2 つ目を開かない。"""
+    """この cwd で動いている codex TUI がどこかにあるか（herdr の外も含む）。"""
     for l in ap.sh("ps", "-axo", "pid=,command=").stdout.splitlines():
         pid, _, cmd = l.strip().partition(" ")
         if re.search(r"(^|/)codex(\s|$)", cmd) and not re.search(r"(^|/)codex\s+(exec|app-server)\b", cmd):
@@ -253,42 +240,7 @@ def codex_tui_in(cwd):
     return False
 
 
-def codex_ready(p):
-    for _ in range(60):
-        time.sleep(1)
-        screen = ap.sh("herdr", "pane", "read", p, "--source", "visible", "--lines", "15").stdout
-        if "›" in screen or "context left" in screen:
-            time.sleep(2)
-            return True
-    return False
-
-
 # ---------- 共通 ----------
-
-def herdr_up():
-    return ap.sh("herdr", "status", "server").stdout.find("running") >= 0
-
-
-def revive_in_tab(cmd, cwd, ready):
-    t = ap.herdr("tab", "create", "--cwd", cwd, "--label", "rl-resume", "--no-focus")
-    if not t:
-        return "FAILED: herdr のタブを作れなかった"
-    p = t["root_pane"]["pane_id"]
-    ap.sh("herdr", "pane", "run", p, cmd)
-    r = ready(p)
-    if r is not True and not str(r).startswith("moved"):
-        # 起動しかけのコピーを残さない。残すと、次の試行が同じセッションで 2 つ目を開いてしまう
-        ap.sh("herdr", "pane", "send-keys", p, "C-c")
-        time.sleep(1)
-        ap.sh("herdr", "pane", "send-keys", p, "C-c")
-        time.sleep(2)
-        ap.sh("herdr", "pane", "close", p)
-        return f"FAILED: 再開してもプロンプトまで進まなかった（{r}）。そのタブは閉じた。backoff をはさんでやり直す"
-    if AUTO_ARMED.search(ap.sh("herdr", "pane", "read", p, "--source", "visible", "--lines", "15").stdout):
-        return f"resumed: 新しい herdr タブ（pane {p}）で再開した。まだ制限中なので、セッション自身の自動再開が仕掛けてある"
-    ap.sh("herdr", "pane", "run", p, NUDGE)
-    return f"resumed: 新しい herdr タブ（pane {p}）で再開した"
-
 
 def spawn(argv, cwd, env, sid):
     out = open(f"{DIR}/run-{sid[:8]}.log", "a")
@@ -330,7 +282,7 @@ def forked_from(path):
 
 
 def due(s, st, now):
-    """いつ動くかを返す。リセット（+猶予）を過ぎ、かつ前回の試行から backoff の時間がたったあと。"""
+    """いつ動くかを返す。リセット（+猶予）を過ぎ、かつ前回の試行から RETRY がたったあと。"""
     if s["kind"] == "claude" and not s["headless"]:
         # Claude 自身のタイマーはリセット時刻に動く。その間 Mac がスリープしていたら、起きた直後に動く。そちらを先に動かす
         t = max(s["reset"] or s["at"] + 900, WAKE) + GRACE_LIVE
@@ -338,7 +290,7 @@ def due(s, st, now):
         t = (s["reset"] + GRACE) if s["reset"] else s["at"] + 900
     n = st.get("tries", 0)
     if n:
-        t = max(t, st["last"] + min(900 * 2 ** (n - 1), 4 * 3600))
+        t = max(t, st["last"] + RETRY)
     return t
 
 
@@ -348,7 +300,6 @@ def last_wake():
 
 
 WAKE = last_wake()
-BOOT = int((re.search(r"sec = (\d+)", ap.sh("sysctl", "-n", "kern.boottime").stdout) or [0, 0])[1])
 
 
 def under(path, top):
@@ -387,8 +338,7 @@ def tick(dry):
                 log(f"{s['id'][:8]} GAVE UP（{MAX_TRIES} 回試した）: {s['text']}")
                 notify(f"{s['kind']} {s['id'][:8]}（{s['cwd']}）の再開をあきらめた")
             continue
-        s["due"], s["now"] = due(s, st, now), now
-        if now < s["due"] or acted >= PER_TICK:
+        if now < due(s, st, now) or acted >= PER_TICK:
             continue
         try:
             res = (act_claude if s["kind"] == "claude" else act_codex)(s, dry)

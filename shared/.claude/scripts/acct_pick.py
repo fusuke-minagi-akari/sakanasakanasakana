@@ -509,7 +509,35 @@ def fuq_jobs(sid):
                              (sid, sid, time.time() - 7 * 86400)).fetchone() is not None
     except sqlite3.Error:
         return True  # 分からない -> 移さない
-    
+
+
+def polaris_jobs(sid, cfg=None):
+    """polaris キュー (fuq の後継) でこのセッションのジョブが並んでいるか動いているか。設定が無ければ False。
+    jobctl/polaris_jobctl/api.py と同じく GET <api_url>/api/jobs?owner=<username> を直接読む (行に session と state がある)。"""
+    import tomllib, urllib.error, urllib.parse, urllib.request
+    try:
+        with open(cfg or f"{HOME}/.config/polaris-dashboard/config.toml", "rb") as f:
+            c = tomllib.load(f)
+    except (OSError, ValueError):
+        return False
+    owner, base = c.get("username"), str(c.get("api_url") or "http://localhost:8180").rstrip("/")
+    if not owner:
+        return False
+    req = urllib.request.Request(f"{base}/api/jobs?" + urllib.parse.urlencode({"owner": owner}),
+                                 headers={"Accept": "application/json", "X-Polaris-User": owner})
+    try:
+        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=5) as r:
+            rows = json.load(r)
+    except (urllib.error.HTTPError, ValueError):
+        return True  # 届いたが読めない -> 分からない -> 移さない (fuq_jobs と同じ)
+    except OSError:
+        return False  # キューに届かない (社外・euler 停止): 調べようがないので邪魔しない
+    rows = rows.get("jobs", []) if isinstance(rows, dict) else rows
+    return any(isinstance(j, dict) and j.get("session") == sid and j.get("state") in POLARIS_LIVE for j in rows)
+
+
+POLARIS_LIVE = {"queued", "held", "placing", "moving", "running", "throttled", "returning"}
+
 
 def focused(pane_id):
     return any(a.get("pane_id") == pane_id and a.get("focused") for a in (herdr("agent", "list") or {}).get("agents", []))
@@ -536,7 +564,7 @@ def bg_shells(kids, monitor_cmds):
 # ponytail: 単語の許可リストによる判定で、迷ったら「待つだけではない」(= 今まで通りそのウィンドウを待つ) に倒す
 POLL_WORDS = {"done", "fi", "sleep", "echo", "printf", "grep", "egrep", "tail", "head", "wc", "test", "[", "[[", "date",
               "cat", "jq", "true", "false", "pgrep", "seq", "cd", "break", "continue", "id", "ssh", "gh", "kubectl",
-              "python3", "}", "ls", "cut", "tr", "basename", "dirname", "stat"}  # (どれも書き込めない・何も起動しない)
+              "python3", "uv", "just", "}", "ls", "cut", "tr", "basename", "dirname", "stat"}  # (どれも書き込めない・何も起動しない)
 TEST_OPS = {"[", "[[", "test", "=", "!=", "==", "]", "]]"}  # [ ... ] の途中で文が切れた残り (比較の右辺など)
 LEAD = {"!", "timeout", "do", "then", "else", "elif", "if", "while", "until", "{"}
 KUBE_BAD = {"apply", "delete", "create", "patch", "exec", "cp", "run", "edit", "scale", "label", "annotate", "replace", "rollout"}
@@ -679,6 +707,13 @@ def _word_ok(w):
         return not any(x.startswith(("-s", "--set")) for x in w)
     if c == "python3":
         return len(w) > 2 and w[1].endswith("/fuq.py") and w[2] in ("status", "wait", "list")
+    if c == "uv":  # uv run [--project X] [--no-sync] python -m polaris_jobctl wait|status|list
+        rest = w[2:] if w[1:2] == ["run"] else []
+        while rest[:1] in (["--project"], ["--no-sync"]):
+            rest = rest[2:] if rest[0] == "--project" else rest[1:]
+        return rest[:3] == ["python", "-m", "polaris_jobctl"] and rest[3:4] in (["wait"], ["status"], ["list"])
+    if c == "just":
+        return w[1:2] == ["wait"]
     return True
 
 
@@ -689,7 +724,7 @@ def poll_loop(cmd):
         return False  # graphql の書き込み (ファイルや変数から読むクエリも), $'...' や <(...), ヒアドキュメントは読み切れない
     s = _strip(cmd)
     waits = (re.search(r"\b(until|while|for)\b", s) and re.search(r"\bsleep\b", s)) or re.search(r"\btail\b[^|;]*-[fF]\b", s) \
-        or re.search(r"\bfuq\.py\s+wait\b", s)
+        or re.search(r"\bfuq\.py\s+wait\b|\bpolaris_jobctl\s+wait\b|\bjust\s+wait\b", s)
     if not waits:
         return False
     s = re.sub(r"(\d?>|&>)\s*/dev/null(?![\w/])|\d?>&\d\b", " ", s)
@@ -741,7 +776,7 @@ def movable(s, pane, me):
     if others:
         return "background shell running"
     # 待っているだけの fuq waiter は害がない (いずれ時間切れになる)。実際に並んでいるか動いているジョブ、未読の通知は困る
-    if fuq_jobs(s["sessionId"]) or os.path.exists(f"{os.environ.get('OFFLOAD_CACHE', HOME + '/.cache/offload')}/inbox/{s['sessionId']}.jsonl"):
+    if fuq_jobs(s["sessionId"]) or polaris_jobs(s["sessionId"]) or os.path.exists(f"{os.environ.get('OFFLOAD_CACHE', HOME + '/.cache/offload')}/inbox/{s['sessionId']}.jsonl"):
         return "offload job pending / unread job notice"
     info = herdr("pane", "process-info", "--pane", pane["pane_id"])
     shell = (info or {}).get("process_info", {}).get("shell_pid")
@@ -1189,6 +1224,8 @@ def selftest_poll():
           "while python3 ~/.claude/skills/offload/fuq.py status 735 2>&1 | grep -q \"#735  *\\(queued\\|running\\)\"; do /bin/sleep 30; done",
           "CS=c; until timeout 60 gh codespace ssh -c $CS -- 'kubectl -n p logs x 2>&1 | grep -q \"^== pile\"'; do sleep 30; done",
           "python3 ~/.claude/skills/offload/fuq.py wait 729 2>&1 | tail -4",
+          "uv run --project ~/repo/polaris-dashboard --no-sync python -m polaris_jobctl wait 12 2>&1 | tail -4",
+          "cd ~/repo/polaris-dashboard && just wait 12",
           "ssh h 'tail -n +1 -F ~/a.log' | grep -E --line-buffered \"a:|b|Traceback\"",
           "until [ \"$(gh codespace ssh -c c -- 'kubectl get job j -o jsonpath=\"{.s}\"' 2>/dev/null)\" != \"\" ]; do sleep 300; done",
           "s=; while sleep 300; do s=$(gh api graphql -f query='{r{p}}' --jq '.r|\"\\(.p)\"' 2>/dev/null); echo \"$s\" | grep -qE '^MERGED' && break; done",
@@ -1217,6 +1254,8 @@ def selftest_poll():
             "until ssh h true; do sleep 5; done; sed -n '1e ./run.sh' f", "while sleep 5; do awk 'BEGIN{system(\"rm x\")}'; done",
             "while sleep 5; do ssh -oProxyCommand=./run.sh h true; done", "while sleep 5; do ./x ]; done", "while sleep 5; do sort -o out in; done",
             "while sleep 5; do kubectl cordon n get; done", "while sleep 5; do echo $'a\\'b'; ./x; done", "until false; do sleep 1; done; for ./run.sh"]
+    bad += ["uv run --project d python -m polaris_jobctl wait 1; uv run x.py", "while sleep 5; do uv run python -m polaris_jobctl submit x; done",
+            "just wait 1 && just submit x", "while sleep 5; do uv run --with evil python -m polaris_jobctl status 1; done"]
     for c in bad:
         assert not poll_loop(c), c
     # 移す: 待つだけのループは exit ダイアログの shell 項目 (description) と結び付け、作り直す Bash として伝える
@@ -1267,6 +1306,11 @@ def selftest():
     assert envp("claude-c2").endswith("/.claude-c2") and acct_env("claude-c2", {})["CLAUDE_CONFIG_DIR"].endswith("/.claude-c2")
     record("claude", {"rate_limits": {"five_hour": {"used_percentage": 9, "resets_at": time.time() + 99 * 3600}}})
     assert load("claude") is None  # ありえない先のリセットは無視する
+    import tempfile as _t
+    cfg = os.path.join(_t.mkdtemp(), "config.toml")
+    assert polaris_jobs("s", cfg) is False  # 設定が無い -> 何も無い
+    open(cfg, "w").write('username = "u"\napi_url = "http://127.0.0.1:9"\n')
+    assert polaris_jobs("s", cfg) is False  # API に届かない -> 調べようがない -> 邪魔しない
     print("selftest ok")
 
 

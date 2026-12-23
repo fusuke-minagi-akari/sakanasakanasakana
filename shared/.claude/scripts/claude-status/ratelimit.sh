@@ -65,6 +65,18 @@ level_color() {
   fi
 }
 
+# ctx is colored by ABSOLUTE size, not % of the 1M window: per-turn cost scales
+# with tokens re-read, so pain starts ~150K and ~doubles by ~300K — long before
+# the window fills. Overflow risk (nearing 1M) also forces red.
+ctx_color() {
+  local used="$1" size="${2:-0}"
+  if (( size > 0 && used * 100 / size >= 85 )); then printf '%s' "$RED"
+  elif (( used >= 300000 )); then printf '%s' "$RED"
+  elif (( used >= 150000 )); then printf '%s' "$YELLOW"
+  else printf '%s' "$GREEN"
+  fi
+}
+
 # fmt_tokens <n> -> "12", "125K", or "1M"-style compact count
 fmt_tokens() {
   local n="$1"
@@ -85,7 +97,7 @@ render() {
   if [ -n "$ctx_size" ] && [ "$ctx_size" -gt 0 ]; then
     ctx_used=$(jq -r '(.context_window.total_input_tokens // 0) + (.context_window.total_output_tokens // 0)' <<<"$json")
     ctx_pct=$(( ctx_used * 100 / ctx_size ))
-    out="ctx ${BG_TRACK}$(level_color "$ctx_pct")$(bar "$ctx_pct")${RESET} $(fmt_tokens "$ctx_used")/$(fmt_tokens "$ctx_size")"
+    out="ctx ${BG_TRACK}$(ctx_color "$ctx_used" "$ctx_size")$(bar "$ctx_pct")${RESET} $(fmt_tokens "$ctx_used")/$(fmt_tokens "$ctx_size")"
   fi
 
   for key_label in "five_hour:5h" "seven_day:7d"; do

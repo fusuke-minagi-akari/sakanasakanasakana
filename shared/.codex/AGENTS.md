@@ -72,3 +72,11 @@ merge queue があるブランチ（polaris の develop など）に `gh pr merg
 
 - codex: 成果物の出し方は今まで通り。変えない。
 - claude（`~/.claude`）は artifact を作ってよい。claude-c（`~/.claude-c`）と claude-c2（`~/.claude-c2`）は artifact を作らず、`~/Desktop/claude-outputs/<category>/` にローカル HTML を書く。codex が claude / claude-c / claude-c2 の session を引き継いだときも、codex 自身はこの区別に従わず、今まで通りに出す。
+
+## 文脈を太らせない（トークン節約）
+
+1 ターン ≈ 文脈全体の再読。コストはそのターンが何をしたかでなく、文脈の大きさで決まる。文脈が大きいほど毎ターン高い。
+
+- codex の文脈使用率表示が大きくなったら、別の話題に移る前に新しい thread を立てる。1 スレッドに複数テーマを溜めない。
+- 読み取りだけの軽い確認（`git status`・`ls`・`cat`・`grep`・`stat`・`wc` 等）は、太い文脈の中で 1 つずつ叩かず、続けて見るなら `a && b && c` で 1 回にまとめる。
+- 使い捨ての調査・探索（ファイル探し、`grep` 連打、ログ漁り）は、太い本番 thread の中で延々やらず、別の軽い thread に切る。

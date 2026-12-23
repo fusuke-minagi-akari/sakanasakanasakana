@@ -157,8 +157,20 @@ r.WAKE = RESET + 10_000
 check(r.due(inter, {}, 0) == RESET + 10_300, "リセットの間スリープしていた: 猶予は復帰した時刻から数える")
 r.WAKE = 0
 check(r.due({**head, "reset": None, "at": 1000}, {}, 0) == 1900, "リセット時刻が無い: エラーの 15 分後")
-check(r.due(head, {"tries": 1, "last": RESET}, 0) == RESET + 900, "1 回試したあと: +15 分")
-check(r.due(head, {"tries": 7, "last": RESET}, 0) == RESET + 4 * 3600, "backoff の上限は 4 時間")
+check(r.due(head, {"tries": 1, "last": RESET}, 0) == RESET + 1800, "1 回試したあと: +30 分")
+check(r.due(head, {"tries": 7, "last": RESET}, 0) == RESET + 1800, "何回目でも 30 分おき")
+
+# ---------- ウィンドウが閉じている対話型: タブを開かず待つ ----------
+herdr_calls = []
+r.ap.herdr = lambda *a: herdr_calls.append(a) or {}
+r.spawn = lambda *a: herdr_calls.append(a)
+real_sh, r.ap.sh = r.ap.sh, lambda *cmd, timeout=20: herdr_calls.append(cmd) if cmd[0] == "herdr" else type("R", (), {"stdout": ""})()
+for act, k in ((r.act_claude, "claude"), (r.act_codex, "codex")):
+    res = act({"kind": k, "id": sid(30), "cwd": "/tmp", "headless": False, "reset": RESET, "text": "x"}, False)
+    check(res.startswith("wait: ") and "resume" in res, f"{k}: 閉じていたら待つ: {res}")
+check(not any("create" in c or "run" in c for c in herdr_calls) and all(c[:2] == ("agent", "list") for c in herdr_calls),
+      f"タブもプロセスも作らない: {herdr_calls}")
+r.ap.sh = real_sh
 
 # ---------- hook ----------
 for env, rec_sid, want in ((f"{TMP}/.claude-c/", sid(20), "claude-c"), ("", sid(21), "claude"), (f"{TMP}/.claude-c2", sid(22), "claude-c2")):
@@ -200,14 +212,14 @@ r.tick(False)  # 同じ時刻: 動いたものはすべて backoff 中
 check(acts == [sid(7)], f"backoff 中は繰り返さない（待っていたものだけやり直す）: {acts}")
 
 acts.clear()
-os.environ["RL_NOW"] = str(now + 901)
+os.environ["RL_NOW"] = str(now + 1801)
 r.tick(False)
 check(sid(8) in acts and json.load(open(r.STATE))[sid(8)]["tries"] == 2, "backoff のあとでやり直す")
 check(sid(4) not in acts, "NOTICE はやり直さない")
 
 # 30 分を超えて続く 'wait' は 1 回だけ知らせる
-acts.clear(); notes.clear()
-os.environ["RL_NOW"] = str(now + 901 + 1801)
+acts.clear()  # notes は消さない。上の now + 1801 の tick で、もう知らせている
+os.environ["RL_NOW"] = str(now + 1801 + 1801)
 r.tick(False)
 r.tick(False)
 check(sum("まだ続けられない" in n for n in notes) == 1, f"長い待ちは 1 回だけ知らせる: {notes}")
