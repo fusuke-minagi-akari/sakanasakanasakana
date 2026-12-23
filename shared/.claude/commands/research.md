@@ -637,7 +637,7 @@ If no gaps found: 特になし
 - Write in Japanese where natural (section content), English for technical terms and code
 - Be precise but accessible — assume the reader is a smart engineer unfamiliar with this project
 - Bold key terms on first use
-- Cite specific evidence: PR numbers, Notion page titles, Slack dates — don't make things up
+- Cite specific evidence: PR numbers with a short description of what each PR does, Notion page titles, Slack dates — don't make things up
 - **Thin evidence:** if a section has < 2 independent sources, add an italic note: *（情報源が少ないため不確実）*. Do not pad.
 - Tables > prose for lists of people, references, task status
 - **Staleness:** in the People table, append 🔴 to 最終活動 dates that are > 30 days ago
