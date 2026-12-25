@@ -12,6 +12,7 @@ Personal dotfiles for [herdr](https://herdr.dev) + Claude Code. `install.sh` sym
 - **`clip <path…>`** — ファイルをクリップボードへ file object として載せる（macOS=osascript / Linux=xclip）。
 - **git ブランチ可視化デーモン** — herdr の workspace サイドバー + 各 pane ボーダーに `<repo> · <branch> · <N>Δ · PR#<n>` を表示。macOS は launchd、Linux は systemd で常駐。
 - **Claude ステータス監視** — <https://status.claude.com>（Statuspage、認証不要）を 60 秒毎に polling し、Claude Code の statusline に色付きドットを表示（緑=正常 / 黄=`● Code degraded` / 赤=`● API/Code outage` / 青=maintenance / 灰=stale）。状態が**変化した時のみ** herdr 通知 + デスクトップ通知（macOS=osascript / Linux=notify-send）。statusline 側はキャッシュ読みだけで通信しない。障害を待たずに全状態を試せる `test.sh`（fixture 生成・ネット不要、`pin` で実 statusline を任意状態に固定）付き。macOS=launchd `dev.claude.statuspoll` / Linux=systemd `claude-status.timer`。
+- **「待ち」と「停止」の見分け** — Claude のターンが終わっても、起動予約・バックグラウンド作業・ラボのジョブ・使用量制限の解除を待っている間は、herdr に working と見せて `💬 msg returned` / `⏳ …` と表示する。本当に終わったか止まったものだけが `■ stopped` / `⚠ …` になり、`cmd+x 1` の先頭に来る。`shared/.claude/hooks/herdr-claude-done.sh`（`selftest` 付き）。
 - **herdr 本体設定** — 通知・サウンド・テーマ・キーバインド・kitty_graphics を再現。
 - **Claude Code 設定** — settings.json / CLAUDE.md / hooks / commands / skills / scripts をバージョン管理。
 - **1 コマンドで新マシンへ展開** — `install.sh` が symlink を張り（既存は `~/backup` へ退避）、OS 別サービスを登録。依存や launchd/systemd の差は Claude Code が `SETUP.md` を読んで吸収する。

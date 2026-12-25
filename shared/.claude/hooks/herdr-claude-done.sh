@@ -1,16 +1,188 @@
 #!/usr/bin/env bash
-# Fires on Claude Code Stop -> custom herdr banner + sound.
-# Edit TITLE/BODY/POSITION/SOUND below. Safe no-op if herdr not on PATH.
-set -euo pipefail
+# Tells herdr whether a stopped Claude turn is really the end. Hook for Stop, StopFailure, UserPromptSubmit and SessionStart.
+#
+# herdr reads Claude's state off the screen, so a turn that ends with a wakeup, background task or lab job pending looks
+# "done" and jumps to the front of cmd+x 1. On Stop this puts labels on the pane; `line` turns them into the status line
+# "✻ waiting: 1 wakeup…", which herdr's own live_turn_working rule reads as "working".
+# (`herdr pane report-agent` can't do this: for claude, screen detection wins. Checked on 0.7.1.)
+#
+# The agent list then shows "💬 msg returned" / "⏳ …" (will continue by itself) or "■ stopped" / "⚠ …" (needs you).
+# Everything lives in herdr's memory, so a full disk doesn't matter, and herdr itself drops a wait that takes too long
+# (--ttl-ms): the session then surfaces as done.
+# Scripts must not trust herdr's "working" for a waiting pane: acct_pick.pane_sessions() turns it back into idle for them.
+#
+# Usage limit: Claude itself or rl_resume.py continues after the reset -> waiting, unless the reset is > 6 h away.
+# Moved by /balance, or Claude restarted: wakeups and background tasks died with the old process -> stopped, until the
+# next turn ends (/balance's re-arm message starts one). A limit still counts: rl_resume.py continues the new copy too.
+# Full disk with nothing pending: autopilot.py resumes its own sessions when space returns -> waiting; others -> "⚠".
+# Codex has no wakeups, and a lab job can't wake it, so its "done" is always "stopped"; codex() only adds the label.
+#
+#   herdr-claude-done.sh            hook, JSON on stdin
+#   herdr-claude-done.sh line       print the status line text, or nothing
+#   herdr-claude-done.sh selftest
+set -uo pipefail
+DB=${HERDR_WAIT_DB:-$HOME/.cache/offload/fuq.db}
 
-command -v herdr >/dev/null 2>&1 || exit 0
+meta() { herdr pane report-metadata "$@" >/dev/null 2>&1; return 0; }
+stopped() { meta "$1" --source fu:state --state-label "done=$2" --state-label "idle=$2"; }   # idle = done and already looked at
+clear_wait() { meta "$1" --source fu:wait --clear-state-labels; }
+# waiting <seconds until it counts as stuck> <text for the agent list> <text for the status line>
+# herdr never shows "unknown" for a pane that waits, so that label carries the status line text
+waiting() { stopped "$HERDR_PANE_ID" "■ stopped"; meta "$HERDR_PANE_ID" --source fu:wait --state-label "working=$2" --state-label "unknown=$3" --ttl-ms $(( $1 * 1000 )); }
 
-TITLE="Claude done"
-BODY="$(basename "${PWD:-session}") finished"
-POSITION="bottom-right"   # top-left|top-right|bottom-left|bottom-right
-SOUND="done"              # none|done|request
+line() {
+  local text
+  text=$(herdr pane get "$HERDR_PANE_ID" 2>/dev/null | jq -r '.result.pane.state_labels // {} | select(.working) | .unknown // "work pending"' 2>/dev/null)
+  [ -z "$text" ] || printf '✻ waiting: %s…' "$text"   # the "…" must stay last: herdr matches on it
+}
 
-herdr notification show "$TITLE" \
-  --body "$BODY" \
-  --position "$POSITION" \
-  --sound "$SOUND" >/dev/null 2>&1 || true
+at() { date -d "@$1" "$2" 2>/dev/null || date -r "$1" "$2"; }   # epoch to text: GNU, then macOS
+full() { (( $(df -k "${AUTOPILOT_DISK:-$HOME}" | awk 'END{print $4}') < 500000 )); }   # same limit as FULL in autopilot.py
+armed() { [ "$(jq -r '.armed // false' "$HOME/.claude/cache/autopilot/$1.json" 2>/dev/null)" = true ]; }
+
+# limited <transcript>: the conversation ends in a usage limit / overload that will be continued automatically
+limited() {
+  local reset now when; now=$(date +%s)
+  reset=$(python3 -B -c '
+import os, sys
+sys.path.insert(0, os.path.expanduser("~/.claude/scripts"))
+import rl_resume as r
+s = r.claude_stuck(sys.argv[1])
+if s:
+    skip = open(r.SKIP_FILE).read().split() if os.path.exists(r.SKIP_FILE) else []
+    given_up = r.jload(r.STATE, {}).get(s["id"], {}).get("tries", 0) >= r.MAX_TRIES
+    if not (given_up or s["id"] in skip or any(r.under(s["cwd"], c[4:]) for c in skip if c.startswith("cwd:"))):
+        print(int(s["reset"] or s["at"] + 900))' "$1" 2>/dev/null)
+  [[ $reset =~ ^[0-9]+$ ]] || return 1
+  if (( reset - now > 21600 )); then stopped "$HERDR_PANE_ID" "⚠ limit until $(at "$reset" '+%m/%d %H:%M')"; return 0; fi
+  (( reset < now )) && reset=$now
+  when=$(at "$reset" +%H:%M)
+  # rl_resume types "continue" 5 min after the reset and retries every 30 min: past 45 min, something is wrong
+  waiting $(( reset - now + 2700 )) "⏳ limit until $when" "limit, resumes after $when"
+}
+
+# Background shells of this Claude that have run for over 12 h: hung, or forgotten. They must not hide a finished session:
+# every turn would renew the 4 h limit (12/25: two sessions with shells hung for 1.5 and 3 days).
+old_shells() {
+  ps -axww -o ppid=,etime=,command= | awk -v p="${CLAUDE_PID:-$PPID}" '$1 == p && /shell-snapshots/ { n = split($2, a, ":"); if ($2 ~ /-/ || (n == 3 && a[1] >= 12)) k++ } END { print k + 0 }'
+}
+
+# ponytail: runs on every Claude Stop instead of from a Codex hook, which would need approving in /hooks on each change
+codex() {
+  local p
+  for p in $(herdr agent list 2>/dev/null | jq -r '.result.agents[] | select(.agent == "codex" and (.state_labels.done == null or .state_labels.working != null)) | .pane_id' 2>/dev/null); do
+    clear_wait "$p"; stopped "$p" "■ stopped"
+  done
+}
+
+hook() {
+  local in ev sid bg sh cron once err src tr jobs=0 text="" cap=14400
+  in=$(cat)
+  IFS=$'\t' read -r ev sid bg sh cron once err src tr < <(printf '%s' "$in" | jq -r '[.hook_event_name, .session_id,
+    ([.background_tasks[]? | select(.status == null or .status == "running" or .status == "pending")] | length, (map(select(.type == "shell")) | length)),
+    (.session_crons // [] | length), ([.session_crons[]? | select(.recurring != true)] | length),
+    (.error // "-"), (.source // "-"), (.transcript_path // "-")] | @tsv') || return 0
+  [[ $sid =~ ^[A-Za-z0-9_-]+$ ]] || return 0
+  [ "$ev" = SessionStart ] && [ "$src" = compact ] && return 0   # same process, everything it waits for is still there
+  [ "$ev" = Stop ] || clear_wait "$HERDR_PANE_ID"
+  case "$ev" in
+    Stop) ;;
+    StopFailure)
+      case "$err" in rate_limit|server_error|overloaded*) limited "$tr" && return 0 ;; esac
+      if [ "$err" = server_error ] && armed "$sid"; then waiting 2700 "⏳ API error, retrying" "API error, retrying"   # autopilot.py: after 10 min
+      else stopped "$HERDR_PANE_ID" "⚠ stopped (error)"; fi
+      return 0 ;;
+    SessionStart)
+      if [ "$src" != resume ]; then meta "$HERDR_PANE_ID" --source fu:state --clear-state-labels
+      else limited "$tr" || stopped "$HERDR_PANE_ID" "■ stopped"; fi
+      return 0 ;;
+    *) stopped "$HERDR_PANE_ID" "■ stopped"; return 0 ;;   # new turn
+  esac
+
+  codex
+  [ -f "$DB" ] && jobs=$(sqlite3 -readonly -cmd ".timeout 1000" "$DB" "select (select count(*) from jobs where session='$sid' and status in ('queued','staging','running'))
+    + (select count(*) from launches where session='$sid' and detached=1 and status='started' and t > strftime('%s','now') - 604800)" 2>/dev/null)
+  if (( sh )); then
+    local old; old=$(old_shells); (( bg -= old < sh ? old : sh ))
+  fi
+  (( bg ))   && text+=", $bg background"
+  (( cron )) && text+=", $cron wakeup"
+  (( ${jobs:-0} )) && text+=", $jobs lab job"
+  if [ -n "$text" ]; then
+    # ponytail: fixed limits. ScheduleWakeup fires within 1 h -> 80 min (autopilot.py nudges at 75); everything else 4 h
+    # (about when fuq wait-notice gives up). Parse the cron schedule if 4 h proves wrong.
+    (( once )) && cap=4800
+    waiting "$cap" "💬 msg returned" "${text#, }"
+  elif full && armed "$sid"; then waiting 14400 "⏳ disk full" "disk full, resumes when there is space"
+  else
+    clear_wait "$HERDR_PANE_ID"
+    if full; then stopped "$HERDR_PANE_ID" "⚠ stopped (disk full)"; else stopped "$HERDR_PANE_ID" "■ stopped"; fi
+    armed "$sid" && return 0   # autopilot.py makes it continue: not done
+    herdr notification show "Claude done" --body "$(basename "$PWD") finished" --position bottom-right --sound "done" >/dev/null 2>&1
+    return 0
+  fi
+  sleep 1   # keep the turn open until the status line redraws, else herdr sees "done" for a moment
+}
+
+selftest() {
+  local t me; t=$(mktemp -d); me=$(cd "$(dirname "$0")" && pwd)/$(basename "$0"); mkdir "$t/bin"
+  # stand-in for herdr: one file of label=text lines per pane and source
+  cat >"$t/bin/herdr" <<'STUB'
+#!/usr/bin/env bash
+cd "$T"
+case "$1 $2" in
+  "pane report-metadata") f=$3.$5; shift 5; : >"$f"
+    while [ $# -gt 0 ]; do case $1 in --state-label) printf '%s\n' "$2" >>"$f"; shift 2 ;; --ttl-ms) echo $(( $2 / 1000 )) >ttl; shift 2 ;; *) shift ;; esac; done ;;
+  "pane get") cat "$3".* 2>/dev/null | jq -Rn '{result:{pane:{state_labels:([inputs|capture("(?<key>[^=]+)=(?<value>.*)")]|from_entries)}}}' ;;
+  "agent list") echo '{"result":{"agents":[{"agent":"codex","pane_id":"cx","state_labels":{"working":"old"}},{"agent":"claude","pane_id":"other"}]}}' ;;
+  "notification show") echo x >>banner ;;
+esac
+STUB
+  printf '#!/bin/sh\n' >"$t/bin/sleep"; chmod +x "$t/bin/"*
+  export T=$t PATH=$t/bin:$PATH HERDR_WAIT_DB=$t/q.db HERDR_ENV=1 HERDR_PANE_ID=p HOME=$t CLAUDE_CODE_ENTRYPOINT=cli
+  mkdir -p "$t/.claude/cache/autopilot"; ln -s "$(cd "$(dirname "$me")/../scripts" && pwd)" "$t/.claude/scripts"
+  echo '{"armed":true}' >"$t/.claude/cache/autopilot/auto.json"
+  sqlite3 "$t/q.db" "create table jobs(session,status); create table launches(session,detached,status,t); insert into jobs values('j','queued'),('j','done');"
+  # is <what> <waiting text> <done label>, after: ev <event> <session> [more JSON]
+  ev() { printf '{"hook_event_name":"%s","session_id":"%s"%s}' "$1" "$2" "${3:+,$3}" | bash "$me" || { echo "FAIL exit code of $1"; exit 1; }; }
+  is() {
+    local l d; l=$(bash "$me" line); d=$(herdr pane get p | jq -r '.result.pane.state_labels.done // ""')
+    [ "$l" = "${2:+✻ waiting: $2…}" ] && [ "$d" = "$3" ] || { echo "FAIL $1: line '$l', done label '$d'"; exit 1; }
+  }
+  local B='"background_tasks":[{"status":"running"},{"status":"completed"}]' C='"session_crons":[{"recurring":false}]' S='■ stopped'
+  ev Stop a "$B,$C"; is pending '1 background, 1 wakeup' "$S"; [ "$(cat "$t/ttl")" = 4800 ] || { echo "FAIL wakeup limit"; exit 1; }
+  ev SessionStart a '"source":"compact"'; is 'compaction keeps it' '1 background, 1 wakeup' "$S"
+  CLAUDE_CODE_ENTRYPOINT=sdk-cli ev Stop child; is 'claude -p inside the pane changes nothing' '1 background, 1 wakeup' "$S"
+  ev UserPromptSubmit a; is 'new turn' '' "$S"
+  ev Stop a "$B"; ev StopFailure a '"error":"unknown"'; is 'API error' '' '⚠ stopped (error)'
+  ev Stop a "$B"; [ ! -e "$t/banner" ] || { echo "FAIL banner while waiting"; exit 1; }
+  ev Stop a; is finished '' "$S"; [ -e "$t/banner" ] || { echo "FAIL no banner"; exit 1; }
+  ev Stop j; is 'lab job' '1 lab job' "$S"; [ "$(cat "$t/ttl")" = 14400 ] || { echo "FAIL job limit"; exit 1; }
+  printf '#!/bin/sh\necho "77 03-05:06:47 zsh /x/shell-snapshots/y"; echo "77 11:59:00 zsh /x/shell-snapshots/y"; echo "78 13:00:00 zsh /x/shell-snapshots/y"\n' >"$t/bin/ps"; chmod +x "$t/bin/ps"
+  export CLAUDE_PID=77
+  ev Stop a '"background_tasks":[{"status":"running","type":"shell"}]'; is 'only a hung shell' '' "$S"
+  ev Stop a '"background_tasks":[{"status":"running","type":"shell"},{"status":"running","type":"shell"},{"status":"running","type":"subagent"}]'; is 'hung shell does not count' '2 background' "$S"
+  ev SessionStart a '"source":"resume"'; is restart '' "$S"
+  ev SessionStart a '"source":"startup"'; is 'new session' '' ''
+  [ "$(cat "$t/cx.fu:state")" = "$(printf 'done=■ stopped\nidle=■ stopped')" ] && [ ! -s "$t/cx.fu:wait" ] || { echo "FAIL codex"; exit 1; }
+  local soon=$(( $(date +%s) + 3600 )) far=$(( $(date +%s) + 90000 )) L; L="limit, resumes after $(at $soon +%H:%M)"
+  err() { printf '{"type":"assistant","isApiErrorMessage":true,"error":"%s","sessionId":"l","uuid":"u","cwd":"/x/y","timestamp":"%s","quotaLimits":{"resetsAt":%s},"message":{"content":[{"type":"text","text":"x"}]}}\n' "$1" "$(date -u +%FT%TZ)" "$2" >"$t/tr"; ev StopFailure "${3:-l}" "\"error\":\"$1\",\"transcript_path\":\"$t/tr\""; }
+  err rate_limit $soon; is 'usage limit' "$L" "$S"
+  ev SessionStart new "\"source\":\"resume\",\"transcript_path\":\"$t/tr\""; is 'moved while limited' "$L" "$S"
+  err rate_limit $far; is 'weekly limit' '' "⚠ limit until $(at $far '+%m/%d %H:%M')"
+  mkdir -p "$t/.claude/cache/rl-resume"; echo 'cwd:/x' >"$t/.claude/cache/rl-resume/skip"
+  err rate_limit $soon; is 'limit that rl_resume skips' '' '⚠ stopped (error)'
+  err authentication_failed 0; is 'login error' '' '⚠ stopped (error)'
+  err server_error 0; is 'server error' '' '⚠ stopped (error)'
+  err server_error 0 auto; is 'server error, autonomous' 'API error, retrying' "$S"
+  printf '#!/bin/sh\necho "x 1 1 9 1%% /"\n' >"$t/bin/df"; chmod +x "$t/bin/df"
+  ev Stop auto; is 'disk full, autonomous' 'disk full, resumes when there is space' "$S"
+  ev Stop a; is 'disk full' '' '⚠ stopped (disk full)'
+  echo ok
+}
+
+[ "${1:-}" = selftest ] && { selftest; exit; }
+# Only in a herdr pane, and not for a `claude -p` that a session runs in its own pane
+[ "${HERDR_ENV:-}" = 1 ] && [ -n "${HERDR_PANE_ID:-}" ] && [[ ${CLAUDE_CODE_ENTRYPOINT:-cli} != sdk* ]] || exit 0
+if [ "${1:-}" = line ]; then line; else hook; fi
+exit 0

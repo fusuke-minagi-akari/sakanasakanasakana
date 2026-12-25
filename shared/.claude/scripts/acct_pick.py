@@ -247,7 +247,12 @@ def pane_sessions(sessions):
         info = (herdr("pane", "process-info", "--pane", a["pane_id"]) or {}).get("process_info", {})
         for q in info.get("foreground_processes", []):
             if q.get("pid") in by_pid:
-                out[by_pid[q["pid"]]] = a
+                sid = by_pid[q["pid"]]
+                # herdr-claude-done.sh は、起動待ちのセッションを herdr に working と見せる。ターンは終わっているので、ここでは idle に戻す
+                if a.get("agent_status") == "working" and sessions[sid].get("status") in ("idle", "shell") \
+                        and (a.get("state_labels") or {}).get("working"):
+                    a["agent_status"] = "idle"
+                out[sid] = a
     return out
 
 

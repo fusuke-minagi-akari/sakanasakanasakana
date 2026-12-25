@@ -41,3 +41,7 @@ printf '%s' "$(IFS=' '; echo "${parts[*]:-}")"
 # job progress line (written by `jobbar` from inside this session) — second line
 job=$(bash "$HOME/.claude/scripts/jobbar/render.sh" "$(printf '%s' "$INPUT" | jq -r '.session_id // empty' 2>/dev/null)")
 if [ -n "$job" ]; then printf "\n%s" "$job"; fi   # if, not &&: a non-zero exit hides the whole status line
+
+# "✻ waiting: 1 wakeup…" while the stopped turn still has work pending — herdr reads this line as "working"
+wait=$(bash "$HOME/.claude/hooks/herdr-claude-done.sh" line 2>/dev/null)
+if [ -n "$wait" ]; then printf "\n%s" "$wait"; fi
