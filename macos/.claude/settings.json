@@ -125,12 +125,33 @@
     ],
     "PreToolUse": [
       {
+        "matcher": "Write|Edit|ScheduleWakeup|CronCreate|SendMessage|RemoteTrigger",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"$HOME/.claude/skills/offload/delete_guard.py\"",
+            "timeout": 10
+          }
+        ]
+      },
+      {
         "matcher": "Bash",
         "hooks": [
           {
             "type": "command",
             "command": "python3 \"$HOME/.claude/skills/offload/hook.py\"",
             "timeout": 10
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"$HOME/.claude/skills/offload/delete_guard.py\"",
+            "timeout": 5
           }
         ]
       }
