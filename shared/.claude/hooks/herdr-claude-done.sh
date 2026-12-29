@@ -6,6 +6,9 @@
 # "✻ waiting: 1 wakeup…", which herdr's own live_turn_working rule reads as "working".
 # (`herdr pane report-agent` can't do this: for claude, screen detection wins. Checked on 0.7.1.)
 #
+# manifest() adds one rule of ours on top: with nothing running (only a wakeup, a usage limit…) the pane is "unknown", which herdr
+# draws grey and last in the list. So orange = something is running, grey = will check back by itself, blue = finished, new.
+#
 # The agent list then shows "💬 msg returned" / "⏳ …" (will continue by itself) or "■ stopped" / "⚠ …" (needs you).
 # Everything lives in herdr's memory, so a full disk doesn't matter, and herdr itself drops a wait that takes too long
 # (--ttl-ms): the session then surfaces as done.
@@ -27,12 +30,17 @@ meta() { herdr pane report-metadata "$@" >/dev/null 2>&1; return 0; }
 stopped() { meta "$1" --source fu:state --state-label "done=$2" --state-label "idle=$2"; }   # idle = done and already looked at
 clear_wait() { meta "$1" --source fu:wait --clear-state-labels; }
 # waiting <seconds until it counts as stuck> <text for the agent list> <text for the status line>
-# herdr never shows "unknown" for a pane that waits, so that label carries the status line text
+# the "unknown" label carries the status line text; a grey pane (see manifest) also shows it in the agent list, e.g. "1 wakeup"
 waiting() { stopped "$HERDR_PANE_ID" "■ stopped"; meta "$HERDR_PANE_ID" --source fu:wait --state-label "working=$2" --state-label "unknown=$3" --ttl-ms $(( $1 * 1000 )); }
 
 line() {
   local text
   text=$(herdr pane get "$HERDR_PANE_ID" 2>/dev/null | jq -r '.result.pane.state_labels // {} | select(.working) | .unknown // "work pending"' 2>/dev/null)
+  # nothing wakes Claude when a detached codex ends, so look here, at every redraw
+  if [[ $text == *"background codex"* ]] && ! detached; then
+    text=${text#*background codex}; text=${text#, }
+    if [ -n "$text" ]; then waiting 4800 "💬 msg returned" "$text"; else clear_wait "$HERDR_PANE_ID"; fi
+  fi
   [ -z "$text" ] || printf '✻ waiting: %s…' "$text"   # the "…" must stay last: herdr matches on it
 }
 
@@ -61,10 +69,50 @@ if s:
   waiting $(( reset - now + 2700 )) "⏳ limit until $when" "limit, resumes after $when"
 }
 
-# Background shells of this Claude that have run for over 12 h: hung, or forgotten. They must not hide a finished session:
+# herdr's own Claude rules plus fu_waiting. A local file replaces the downloaded one, so it is rebuilt whenever that one is updated.
+manifest() {
+  local r=${XDG_STATE_HOME:-$HOME/.local/state}/herdr/agent-detection/remote/claude.toml l=${XDG_CONFIG_HOME:-$HOME/.config}/herdr/agent-detection/claude.toml
+  [ -s "$r" ] || return 0
+  [ "$l" -nt "$r" ] && [ "$l" -nt "$0" ] && return 0
+  mkdir -p "${l%/*}" 2>/dev/null
+  if { { cat "$r" && cat <<'RULE'
+
+# added by ~/.claude/hooks/herdr-claude-done.sh, which also rebuilds this file: edit there
+[[rules]]
+id = "fu_waiting"
+state = "unknown"
+priority = 972
+region = "bottom_non_empty_lines(12)"
+line_regex = ['^\s*✻ waiting: .*…\s*$']
+not = [
+  { contains = ["esc to interrupt"] },
+  { line_regex = ['✻ waiting: .*(background|lab job)'] },
+  { line_regex = ['Waiting for [1-9]\d* background agents? to finish'] },
+  { line_regex = ['…\s+\(\d+[smh](?:\s|·)'] },
+]
+RULE
+  } >"$l.$$"; } 2>/dev/null; then
+    mv "$l.$$" "$l" && { herdr server reload-agent-manifests >/dev/null 2>&1 || rm -f "$l"; }   # no reload: build it again at the next Stop
+  else rm -f "$l.$$"; fi   # full disk: keep the old one
+  return 0
+}
+
+# Background shells of this Claude that have run for over 12 h, or whose only commands are grep and the like, each running for over 1 h
+# (12/29: a finished session stayed orange behind a grep that waited 8 h for input): hung, or forgotten. They must not hide a finished session:
 # every turn would renew the 4 h limit (12/25: two sessions with shells hung for 1.5 and 3 days).
 old_shells() {
-  ps -axww -o ppid=,etime=,command= | awk -v p="${CLAUDE_PID:-$PPID}" '$1 == p && /shell-snapshots/ { n = split($2, a, ":"); if ($2 ~ /-/ || (n == 3 && a[1] >= 12)) k++ } END { print k + 0 }'
+  ps -axww -o pid=,ppid=,etime=,command= | awk -v p="${CLAUDE_PID:-$PPID}" '
+    $1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ { up[$1] = $2; n = split($3, a, ":"); h[$1] = $3 ~ /-/ ? 99 : (n == 3 ? a[1] + 0 : 0); snap[$1] = /shell-snapshots/; c = $4; sub(/.*\//, "", c); cmd[$1] = c }
+    END {
+      for (i in up) if (!snap[i]) { for (j = i; (j in up) && up[j] != p; j = up[j]) if (up[j] == j) break
+        if (j in up && up[j] == p && j != i) { if (h[i] >= 1 && cmd[i] ~ /^(grep|ugrep|rg|head|wc|sort|sed|awk|_)$/) idle[j] = 1; else busy[j] = 1 } }
+      for (i in up) if (up[i] == p && snap[i] && (h[i] >= 12 || (h[i] >= 1 && idle[i] && !busy[i]))) k++
+      print k + 0 }'
+}
+
+# A detached (nohup) codex job started from this pane is still running, for under 12 h. Claude doesn't list those as tasks.
+detached() {
+  ps -axEww -o etime=,command= 2>/dev/null | awk -v p=" HERDR_PANE_ID=$HERDR_PANE_ID " 'index($0 " ", p) && / exec / && $2 ~ /codex$/ { n = split($1, a, ":"); if ($1 !~ /-/ && !(n == 3 && a[1] >= 12)) f = 1 } END { exit !f }'
 }
 
 # ponytail: runs on every Claude Stop instead of from a Codex hook, which would need approving in /hooks on each change
@@ -99,15 +147,15 @@ hook() {
     *) stopped "$HERDR_PANE_ID" "■ stopped"; return 0 ;;   # new turn
   esac
 
-  codex
+  codex; manifest
   [ -f "$DB" ] && jobs=$(sqlite3 -readonly -cmd ".timeout 1000" "$DB" "select (select count(*) from jobs where session='$sid' and status in ('queued','staging','running'))
     + (select count(*) from launches where session='$sid' and detached=1 and status='started' and t > strftime('%s','now') - 604800)" 2>/dev/null)
   if (( sh )); then
     local old; old=$(old_shells); (( bg -= old < sh ? old : sh ))
   fi
-  (( bg ))   && text+=", $bg background"
+  if (( bg )); then text+=", $bg background"; elif detached; then text+=", background codex"; fi
+  (( ${jobs:-0} )) && text+=", $jobs lab job"   # before the wakeup: a narrow pane cuts off the end
   (( cron )) && text+=", $cron wakeup"
-  (( ${jobs:-0} )) && text+=", $jobs lab job"
   if [ -n "$text" ]; then
     # ponytail: fixed limits. ScheduleWakeup fires within 1 h -> 80 min (autopilot.py nudges at 75); everything else 4 h
     # (about when fuq wait-notice gives up). Parse the cron schedule if 4 h proves wrong.
@@ -139,6 +187,7 @@ case "$1 $2" in
 esac
 STUB
   printf '#!/bin/sh\n' >"$t/bin/sleep"; chmod +x "$t/bin/"*
+  unset XDG_CONFIG_HOME XDG_STATE_HOME
   export T=$t PATH=$t/bin:$PATH HERDR_WAIT_DB=$t/q.db HERDR_ENV=1 HERDR_PANE_ID=p HOME=$t CLAUDE_CODE_ENTRYPOINT=cli
   mkdir -p "$t/.claude/cache/autopilot"; ln -s "$(cd "$(dirname "$me")/../scripts" && pwd)" "$t/.claude/scripts"
   echo '{"armed":true}' >"$t/.claude/cache/autopilot/auto.json"
@@ -158,10 +207,22 @@ STUB
   ev Stop a "$B"; [ ! -e "$t/banner" ] || { echo "FAIL banner while waiting"; exit 1; }
   ev Stop a; is finished '' "$S"; [ -e "$t/banner" ] || { echo "FAIL no banner"; exit 1; }
   ev Stop j; is 'lab job' '1 lab job' "$S"; [ "$(cat "$t/ttl")" = 14400 ] || { echo "FAIL job limit"; exit 1; }
-  printf '#!/bin/sh\necho "77 03-05:06:47 zsh /x/shell-snapshots/y"; echo "77 11:59:00 zsh /x/shell-snapshots/y"; echo "78 13:00:00 zsh /x/shell-snapshots/y"\n' >"$t/bin/ps"; chmod +x "$t/bin/ps"
+  printf '#!/bin/sh\necho "1 77 03-05:06:47 zsh /x/shell-snapshots/y"; echo "2 77 11:59:00 zsh /x/shell-snapshots/y"; echo "5 2 11:59:00 sleep 60"; echo "6 2 11:59:00 grep x"; echo "3 78 13:00:00 zsh /x/shell-snapshots/y"\n' >"$t/bin/ps"; chmod +x "$t/bin/ps"
   export CLAUDE_PID=77
   ev Stop a '"background_tasks":[{"status":"running","type":"shell"}]'; is 'only a hung shell' '' "$S"
   ev Stop a '"background_tasks":[{"status":"running","type":"shell"},{"status":"running","type":"shell"},{"status":"running","type":"subagent"}]'; is 'hung shell does not count' '2 background' "$S"
+  printf '#!/bin/sh\necho "1 77 08:40:50 zsh /x/shell-snapshots/y"; echo "2 1 08:40:50 zsh /x/shell-snapshots/y"; echo "3 2 08:40:46 /usr/bin/grep -rn x"; echo "4 1 08:40:49 head"\n' >"$t/bin/ps"
+  ev Stop a '"background_tasks":[{"status":"running","type":"shell"}]'; is 'grep hung for 8 h' '' "$S"
+  printf '#!/bin/sh\necho "1 77 08:40:50 zsh /x/shell-snapshots/y"; echo "3 1 00:02 grep x"\n' >"$t/bin/ps"
+  ev Stop a '"background_tasks":[{"status":"running","type":"shell"}]'; is 'poll loop caught in its grep' '1 background' "$S"
+  printf '#!/bin/sh\necho "07:21:00 /x/bin/codex exec hi HERDR_PANE_ID=p A=1"\n' >"$t/bin/ps"
+  cp "$t/bin/ps" "$t/ps1"
+  ev Stop a "$C"; is 'detached codex' 'background codex, 1 wakeup' "$S"
+  printf '#!/bin/sh\necho "07:21:00 /x/bin/codex exec hi HERDR_PANE_ID=p2 A=1"\n' >"$t/bin/ps"; is 'it ended, wakeup left' '1 wakeup' "$S"
+  cp "$t/ps1" "$t/bin/ps"; ev Stop a; is 'only a detached codex' 'background codex' "$S"
+  printf '#!/bin/sh\n' >"$t/bin/ps"; is 'it ended' '' "$S"; is 'and stays ended' '' "$S"
+  mkdir -p "$t/.local/state/herdr/agent-detection/remote"; echo 'id = "claude"' >"$t/.local/state/herdr/agent-detection/remote/claude.toml"
+  ev Stop a; [ "$(grep -cE '^id = "(claude|fu_waiting)"' "$t/.config/herdr/agent-detection/claude.toml")" = 2 ] || { echo "FAIL manifest"; exit 1; }
   ev SessionStart a '"source":"resume"'; is restart '' "$S"
   ev SessionStart a '"source":"startup"'; is 'new session' '' ''
   [ "$(cat "$t/cx.fu:state")" = "$(printf 'done=■ stopped\nidle=■ stopped')" ] && [ ! -s "$t/cx.fu:wait" ] || { echo "FAIL codex"; exit 1; }

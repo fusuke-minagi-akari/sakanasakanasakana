@@ -109,7 +109,7 @@ def free_gb():
 def running(sid):
     for f in glob.glob(f"{HOME}/.claude/sessions/*.json"):
         try:
-            d = json.load(open(f))
+            d = json.JSONDecoder().raw_decode(open(f).read())[0]  # 満杯のとき壊れて、後ろに余分な } が付くことがある
             if d.get("sessionId") == sid:
                 os.kill(d["pid"], 0)
                 return True
@@ -306,12 +306,26 @@ def armed_panes(ap):
     armed = {k: v for k, v in armed.items() if v.get("armed")}
     if not armed:
         return
-    panes = ap.pane_sessions(ap.live_sessions())  # herdr の session id は古いことがあるので pid で探す
+    panes = claude_panes(ap)
     if any(st.get("kind") == "codex" for st in armed.values()):
         panes.update(codex_panes(ap))
     for sid, st in armed.items():
         if sid in panes:
             yield sid, st, panes[sid]
+
+
+def claude_panes(ap):
+    """session id -> pane。herdr の session id は古いことがあるので pid で探す。ディスクが一杯になると Claude の sessions/*.json が
+    壊れたまま更新されなくなる（12/25 に 4 つ）ので、pid で分からない pane だけ herdr の id を使う。"""
+    panes = ap.pane_sessions(ap.live_sessions())
+    known = {a["pane_id"] for a in panes.values()}
+    for a in (ap.herdr("agent", "list") or {}).get("agents", []):
+        sid = (a.get("agent_session") or {}).get("value")
+        if a.get("agent") == "claude" and sid and a["pane_id"] not in known:
+            if a.get("agent_status") in ("working", "unknown") and (a.get("state_labels") or {}).get("working"):
+                a["agent_status"] = "idle"  # 起動待ち。pane_sessions() と同じ
+            panes.setdefault(sid, a)
+    return panes
 
 
 def codex_panes(ap):
@@ -337,9 +351,11 @@ def codex_panes(ap):
 
 
 def draft(ap, st, pane):
-    """入力欄に書きかけの文字がある（か、入力欄が見えない）。"""
+    """いま打ってはいけない: 入力欄に書きかけの文字がある、入力欄が見えない、まだ動いている。"""
     if st.get("kind") != "codex":
-        return ap.prompt_text(pane) != ""
+        # herdr の状態は、規則を読み直した直後などに一瞬 done になる。送る前に画面でも確かめる
+        rows = [l for l in ap.sh("herdr", "pane", "read", pane, "--source", "visible", "--lines", "60").stdout.splitlines() if l.strip()][-12:]
+        return bool(re.search(r"⏵.*esc to interrupt|Waiting for \d+ background agent", "\n".join(rows))) or ap.prompt_text(pane) != ""
     lines = ap.sh("herdr", "pane", "read", pane, "--source", "visible", "--lines", "60", "--format", "ansi").stdout.splitlines()
     at = [l for l in lines if ap.ANSI.sub("", l).lstrip().startswith("›")]
     return not at or ap.ANSI.sub("", re.sub(r"\x1b\[2m.*?(\x1b\[0m|\x1b\[22m|$)", "", at[-1])).strip() != "›"  # 薄い文字は空欄のヒント
@@ -434,7 +450,7 @@ def arm_missed(ap, since):
         if save(sid, {"armed": True, "kind": kind, "cwd": cwd, "blocks": 0, "nudges": 0, "disk": time.time()} if on else {"off": True, "wake": st.get("wake")}):
             log(f"{sid[:8]} {said[-1][1]}: sent while the disk was full")
 
-    for sid, d in ap.live_sessions().items():
+    for sid, d in claude_panes(ap).items():
         apply(sid, [(t, x["text"]) for t, e in entries(sid) if not e.get("isMeta") for x in content(e) if x.get("type") == "text"], "claude", d.get("cwd"))
     for sid in codex_panes(ap):
         for f in glob.glob(f"{HOME}/.codex/sessions/*/*/*/rollout-*-{sid}.jsonl"):
@@ -612,8 +628,10 @@ def selftest():
     globals()["entries"] = lambda sid: [ok, bad, row(type="tool_result", content="read ok")]
     assert disk_error_at("d") == 1
     class AP:
-        live_sessions = staticmethod(lambda: {"late": {"cwd": "/"}, "chat": {"cwd": "/"}})
-        herdr = staticmethod(lambda *a: None)
+        live_sessions = staticmethod(lambda: {})
+        pane_sessions = staticmethod(lambda ss: {"late": {"pane_id": "p1", "cwd": "/"}})
+        herdr = staticmethod(lambda *a: {"agents": [{"agent": "claude", "pane_id": p, "cwd": "/", "agent_session": {"value": v}} for p, v in (("p1", "stale"), ("p2", "chat"))]})
+    assert {k: v["pane_id"] for k, v in claude_panes(AP).items()} == {"late": "p1", "chat": "p2"}  # pid が優先。分からない pane だけ herdr の id
     globals()["entries"] = lambda sid: [row(type="text", text="keep going /loop" if sid == "late" else "why is the disk full?")]
     real_arm(AP, 0)
     assert load("late")["armed"] and not load("chat")
