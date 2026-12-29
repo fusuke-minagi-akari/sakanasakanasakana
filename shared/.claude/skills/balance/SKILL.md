@@ -42,6 +42,10 @@ How it decides (all in `acct_pick.py`: `plan()`, `movable()`, `_move()`, `finish
     re-create exactly those, then checks the new process holds the same set ("re-created N/N"). If the list shows
     anything else (a shell, an agent), it picks "Stay" and leaves the window. A loop's next wake can shift by up
     to a minute; re-created monitors start their script over (may re-report events they already reported).
+  - unfinished work: if the last turn ended in an API error (usually the usage limit), the session is told to continue
+    that work by itself, no prompt from the user ("continuing its cut-off work" in the log). A loop whose turn was cut
+    off is re-created too, with a wakeup in 20 min as a fallback. Work that was finished, that the user interrupted, or
+    that waits for the user's decision is not restarted.
   - the Bash working directory: a restart puts Bash back in the launch folder, so if the session had `cd`'d
     elsewhere it is told to `cd` back.
   - the jobbar progress line (copied to the new session id).

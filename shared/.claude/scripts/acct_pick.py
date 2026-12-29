@@ -338,19 +338,34 @@ def transcript(sid):
 def session_state(path, started_ms, now=None):
     """このプロセスがメモリにだけ持っていて、再起動で失うものを transcript (起動以降の記録) から読む:
     {"crons": [CronCreate input], "monitors": [Monitor input], "wakeup": ScheduleWakeup input + "at" (epoch s) or None,
-     "workflows": int still running, "monitor_cmds": [command]}"""
+     "workflows": int still running, "monitor_cmds": [command],
+     "cut": 最後のターンが API エラー (使用量の上限など) で途切れたまま。移したら続きをやらせる}"""
     now = now or time.time()
     since = datetime.datetime.fromtimestamp(started_ms / 1000, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
     uses, crons, monitors, workflows, wakeup, ended, deleted, bg = {}, {}, {}, {}, None, set(), set(), []
     cwd = None  # Bash の最後の作業ディレクトリ
+    cut = fired = False  # fired: loop が起きたターンの途中
     with open(path, "rb") as f:
         for line in f:
-            if not (b'"tool_use"' in line or b'"tool_result"' in line or b"task-notification" in line):
+            if not (b'"tool_use"' in line or b'"tool_result"' in line or b"task-notification" in line
+                    or b'"type":"assistant"' in line or b"scheduled_task_fire" in line or b"[Request interrupted" in line):
                 continue
             try:
                 d = json.loads(line)
             except ValueError:
                 continue
+            if d.get("type") == "assistant" and not d.get("isSidechain"):  # 起動より前の記録も見る (上限のあと再起動した場合)
+                m = d.get("message") or {}
+                if d.get("isApiErrorMessage"):
+                    cut = True
+                elif m.get("model") != "<synthetic>":  # "No response requested." は返答ではない
+                    cut = False
+                    if fired and m.get("stop_reason") == "end_turn":  # loop のターンが予約し直さずに終わった
+                        wakeup, fired = None, False
+            elif d.get("type") == "user" and not d.get("isSidechain") and "[Request interrupted" in str((d.get("message") or {}).get("content"))[:200]:
+                cut = False  # 利用者が止めた。勝手に再開しない
+            elif d.get("subtype") == "scheduled_task_fire" and "/loop wakeup" in str(d.get("content")):
+                fired = True
             if (d.get("timestamp") or "")[:19] < since:
                 continue
             content = (d.get("message") or {}).get("content")
@@ -387,6 +402,7 @@ def session_state(path, started_ms, now=None):
                         workflows[b["tool_use_id"]] = res.get("taskId") or res.get("runId")
                     elif name == "ScheduleWakeup":
                         wakeup = None if inp.get("stop") else {**inp, "at": (res.get("scheduledFor") or 0) / 1000}
+                        fired = False
                     elif name == "Bash" and inp.get("command"):
                         # 今も動いているかは子プロセスで確かめる (split_shells)。前で始めて後からバックグラウンドに回したものもある
                         bg.append({**inp, "_cwd": use_cwd})  # 動き始めたときの作業ディレクトリ (作り直しはそこで)
@@ -396,10 +412,12 @@ def session_state(path, started_ms, now=None):
                   and not (not res.get("recurring", True) and (res.get("nextFireAt") or 0) / 1000 < now)]
     live_mon = [inp for tid, (inp, use) in monitors.items() if tid not in ended and use not in ended]
     running_wf = sum(1 for use, tid in workflows.items() if use not in ended and tid not in ended)
-    if wakeup and wakeup["at"] < now - 120:  # 発火して予約し直されていない。終わっている
+    # 発火して予約し直されていない loop は終わっている。ただし発火したターンが上限で途切れたなら、まだ生きている
+    # (Claude Code が自分で予約し直すが、transcript には残らない)
+    if wakeup and wakeup["at"] < now - 120 and not cut:
         wakeup = None
     return {"crons": live_crons, "monitors": live_mon, "wakeup": wakeup, "workflows": running_wf,
-            "monitor_cmds": [m.get("command") for m in live_mon if m.get("command")], "cwd": cwd, "bg": bg, "polls": []}
+            "monitor_cmds": [m.get("command") for m in live_mon if m.get("command")], "cwd": cwd, "bg": bg, "polls": [], "cut": cut}
 
 
 def exit_dialog_filter(rows, st):
@@ -424,6 +442,7 @@ def exit_dialog_filter(rows, st):
         if kind == "monitor":
             m = next((m for m in st["monitors"] if m not in mons and same(m.get("description"), text)), None)
         elif kind == "scheduled task" and "wakes in" in it:
+            text = it.split("·", 2)[-1]  # prompt の中に "·" があってもよい
             m = st["wakeup"] if st["wakeup"] and same(st["wakeup"].get("prompt"), text) else None
         elif kind == "scheduled task":
             m = next((c for c in st["crons"] if c not in crons and same(c.get("prompt"), text)), None)
@@ -452,9 +471,15 @@ def rearm_bash(b):
     return f"cd {shlex.quote(b['_cwd'])} && {b['command']}" if b.get("_cwd") else b["command"]
 
 
+def wake_delay(w):
+    """loop の残り時間。発火したターンが途切れた loop は続きを今やらせるので、こちらは 20 分後の保険にする。"""
+    left = w["at"] - time.time()
+    return 1200 if left < -120 else int(max(60, left))
+
+
 def rearm_prompt(st, to, launch_cwd=None):
     """移したセッションに、再起動で元に戻ったものを伝える 1 行 (Enter で送られる)。Bash の作業ディレクトリと、
-    作り直すべきセッション限りのタスク。None: 伝えることがない。"""
+    作り直すべきセッション限りのタスク。途切れた仕事は、利用者に言われなくても続けさせる。None: 伝えることがない。"""
     items = [f"CronCreate({json.dumps({k: c[k] for k in ('cron', 'prompt', 'recurring') if k in c}, ensure_ascii=False)})"
              for c in st["crons"]]
     items += [f"Monitor({json.dumps({k: m[k] for k in ('command', 'ws', 'description', 'timeout_ms') if k in m}, ensure_ascii=False)})"
@@ -463,10 +488,10 @@ def rearm_prompt(st, to, launch_cwd=None):
               for b in st.get("polls", [])]  # 待つだけのループ。同じコマンドで見張り直す
     w = st["wakeup"]
     if w:  # (monitor は timeout をまるごと付けて作り直す。切れたらセッションがいつも通り張り直す)
-        items.append("ScheduleWakeup(" + json.dumps({"delaySeconds": int(max(60, w["at"] - time.time())), "prompt": w.get("prompt", ""),
+        items.append("ScheduleWakeup(" + json.dumps({"delaySeconds": wake_delay(w), "prompt": w.get("prompt", ""),
                                                       "reason": w.get("reason", "")}, ensure_ascii=False) + ")")
     cd = st.get("cwd") if st.get("cwd") and st.get("cwd") != launch_cwd else None
-    if not items and not cd:
+    if not items and not cd and not st.get("cut"):
         return None
     msg = "[balance] This window was just restarted to move it to the " + to + " account. "
     if cd:
@@ -474,7 +499,11 @@ def rearm_prompt(st, to, launch_cwd=None):
     if items:
         msg += ("Session-only tasks ended with the old process. Re-create exactly these, with exactly these arguments: "
                 + " ; ".join(items) + " . ")
-    return msg + "Then reply with one line saying what you did, and do nothing else."  # json.dumps: 生の改行は入らない
+    if st.get("cut"):
+        msg += "Your last turn was cut off by an API error (usually the usage limit); this account has room. "
+    return msg + ("Then carry on by yourself: if your last turn, a /loop turn or a subagent was cut off or left unfinished, continue that "
+                  "work now without asking. If the work was finished, or it is waiting for the user's decision or approval, reply with "
+                  "one line and wait.")  # json.dumps: 生の改行は入らない
 
 
 def stateful_since(path, started_ms):
@@ -774,7 +803,7 @@ def movable(s, pane, me):
     st = session_state(t, s.get("startedAt", 0))
     if st["workflows"]:
         return "workflow running"
-    if st["wakeup"] and st["wakeup"]["at"] - time.time() < 150:
+    if st["wakeup"] and -120 <= st["wakeup"]["at"] - time.time() < 150:
         return "its loop wakes within 2.5 min"
     kids = [sh("ps", "-ww", "-o", "command=", "-p", c).stdout for c in sh("pgrep", "-P", str(pid)).stdout.split()]
     polls, others = split_shells(kids, st)
@@ -918,7 +947,7 @@ def strip_cd(c):
 
 
 def check_rearm(p, old, wait_s=180):
-    """作り直しのターンが終わるのを待ち、新しいプロセスが持つものと古いプロセスが持っていたものを比べる。"""
+    """新しいプロセスが持つものと古いプロセスが持っていたものを比べる。揃えば、セッションが仕事を続けている途中でもよい。"""
     # 待つだけのループ: 古い側は動いていたもの、新しい側はこの起動で走らせたバックグラウンド Bash (すぐ終わることもある)
     key = lambda st, bg: (sorted(json.dumps(c, sort_keys=True) for c in st["crons"]),
                           sorted(json.dumps([m.get("command"), m.get("ws"), m.get("description")]) for m in st["monitors"]),
@@ -934,13 +963,19 @@ def check_rearm(p, old, wait_s=180):
         if not sid:
             continue
         busy_seen |= ss[sid].get("status") == "busy"
-        if ss[sid].get("status") in ("idle", "shell"):
+        idle = ss[sid].get("status") in ("idle", "shell")
+        if (idle or busy_seen) and transcript(sid):
             new = session_state(transcript(sid), ss[sid].get("startedAt", 0))
             got = key(new, [b for b in new["bg"] if b.get("run_in_background") and poll_loop(b["command"])])  # (cd などは数えない)
-            if got == want:
-                return f"re-created {n}/{n} loop/cron/monitor/wait-loop task(s)" if n else "told it its working dir"
+            if got == want and not new["cut"]:  # cut: まだ返事がない、または移した先でもエラーになった
+                return (f"re-created {n}/{n} loop/cron/monitor/wait-loop task(s)" if n else "told it where it was") + (
+                    "; continuing its cut-off work" if old.get("cut") else "")
+            if not idle:
+                continue
             if not busy_seen and time.time() - t0 < 30:
                 continue  # 作り直しのターンがまだ始まっていない (または 2 回の確認の間に終わった)
+            if new["cut"]:
+                return "NEEDS ATTENTION: the restart message ended in an API error too; its work has not continued"
             return (f"NEEDS ATTENTION: re-created tasks differ (crons {len(got[0])}/{len(want[0])}, monitors "
                     f"{len(got[1])}/{len(want[1])}, loop {'ok' if got[2] == want[2] else 'missing'}, wait loops "
                     f"{len(got[3])}/{len(want[3])})")
@@ -1217,6 +1252,27 @@ def selftest_state():
     assert rearm_prompt({**st, "crons": [], "monitors": [], "wakeup": None}, "claude", "/w/sub") is None
     rows = ["Background work is running", "The following will stop when you exit:", "monitor · live",
             "scheduled task · wakes in 10m · loop", "❯ 1. Exit and stop tasks", "2. Move to background and exit", "3. Stay"]
+    # 上限で途切れたターン: 続けさせる。起きた loop のターンが途切れたら loop も残す。ちゃんと終わった loop は生き返らせない
+    say = lambda k, **kw: {"type": "assistant", "timestamp": ts(k), "message": {"model": "m", "stop_reason": "end_turn", "content": []}, **kw}
+    fire = {"type": "system", "subtype": "scheduled_task_fire", "timestamp": ts(100), "content": "Claude resuming /loop wakeup (x)"}
+    err, synth = say(200, isApiErrorMessage=True), say(210, message={"model": "<synthetic>", "content": []})
+    loop = [use(15, "w1", "ScheduleWakeup", {"prompt": "loop"}), res(16, "w1", {"scheduledFor": (t0 + 100) * 1000}), say(17), fire]
+    stop = {"type": "user", "timestamp": ts(220), "message": {"content": [{"type": "text", "text": "[Request interrupted by user]"}]}}
+
+    def state(rs):
+        with tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False) as g:
+            g.write("\n".join(json.dumps(r, separators=(",", ":")) for r in rs))
+        try:
+            return session_state(g.name, int(t0 * 1000))
+        finally:
+            os.unlink(g.name)
+    c = state(loop + [err, synth])
+    assert c["cut"] and c["wakeup"]["prompt"] == "loop" and wake_delay(c["wakeup"]) == 1200
+    assert exit_dialog_filter(["The following will stop when you exit:", "scheduled task · wakes in 16m · loop", "❯ 1. Exit and stop tasks"], c)[0]["wakeup"]
+    assert "continue that work now" in rearm_prompt(c, "claude-c", c["cwd"])
+    assert state(loop + [say(150), err])["wakeup"] is None  # loop は終わっていた。途切れたのは別のターン
+    assert state(loop + [err, say(230)])["cut"] is False and state(loop + [err, stop])["cut"] is False
+    assert rearm_prompt({**c, "wakeup": None}, "claude-c", c["cwd"]) and rearm_prompt({**c, "wakeup": None, "cut": False}, "claude-c", c["cwd"]) is None
     lim, unk = exit_dialog_filter(rows, st)  # cron "keep" は一覧にない。メニューから止めたもの -> 作り直さない
     assert unk is None and lim["crons"] == [] and len(lim["monitors"]) == 1 and lim["wakeup"]
     assert exit_dialog_filter(rows[:2] + ["shell · npm run dev"] + rows[4:], st) == (None, "shell · npm run dev")
