@@ -46,6 +46,11 @@ How it decides (all in `acct_pick.py`: `plan()`, `movable()`, `_move()`, `finish
     that work by itself, no prompt from the user ("continuing its cut-off work" in the log). A loop whose turn was cut
     off is re-created too, with a wakeup in 20 min as a fallback. Work that was finished, that the user interrupted, or
     that waits for the user's decision is not restarted.
+  - a running background process, when the window is stuck on a usage limit: `/exit` would kill it, so only the Claude
+    process is ended (SIGKILL, between turns) and the process keeps running. The resumed session gets its process group
+    and output file (hard link in `~/.claude/cache/acct-usage/kept/`), and waits for it instead of starting it again
+    ("kept running: <pgid>" in the log). Only for processes that write to a file and have their own process group, and
+    only without crons/monitors; otherwise, and for windows that can still work, it waits for the process to end.
   - the Bash working directory: a restart puts Bash back in the launch folder, so if the session had `cd`'d
     elsewhere it is told to `cd` back.
   - the jobbar progress line (copied to the new session id).

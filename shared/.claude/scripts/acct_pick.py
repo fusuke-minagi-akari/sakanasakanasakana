@@ -25,7 +25,7 @@ Codex: 一番新しい ~/.codex/sessions の transcript から rate_limits を�
 --balance: アカウントごとのウィンドウ数の目標 = スコアの比率。再起動しても確実に安全なウィンドウだけを移す
 (movable() を参照)。各ウィンドウはそのペインで /exit し、同じペインで別のアカウントとして resume する。
 """
-import concurrent.futures, datetime, fcntl, glob, json, os, re, shlex, subprocess, sys, time
+import concurrent.futures, datetime, fcntl, glob, json, os, re, shlex, signal, subprocess, sys, time
 
 HOME = os.path.expanduser("~")
 CACHE = f"{HOME}/.claude/cache/acct-usage"
@@ -496,6 +496,9 @@ def rearm_prompt(st, to, launch_cwd=None):
     msg = "[balance] This window was just restarted to move it to the " + to + " account. "
     if cd:
         msg += f"The restart put your Bash shell back in {json.dumps(launch_cwd)}; first run Bash: cd {shlex.quote(cd)} . "
+    for g, path, cmd in st.get("kept", []):
+        msg += (f"Your background command (process group {g}) was NOT stopped and is still running, or has finished since; don't start it "
+                f"again. Its output goes to {path} . It is: {json.dumps(cmd[:300], ensure_ascii=False)} . ")
     if items:
         msg += ("Session-only tasks ended with the old process. Re-create exactly these, with exactly these arguments: "
                 + " ; ".join(items) + " . ")
@@ -784,6 +787,63 @@ def split_shells(kids, st):
     return polls, others
 
 
+def children(pid):
+    """{子の pid: コマンド}"""
+    return {int(c): sh("ps", "-ww", "-o", "command=", "-p", c).stdout for c in sh("pgrep", "-P", str(pid)).stdout.split()}
+
+
+def handover(kids, others, st):
+    """止めずに引き継げるバックグラウンド shell なら [(pgid, 出力ファイル, コマンド)]、1 つでも無理なら None。
+    Claude だけを終わらせても shell は動き続ける: 自分のプロセスグループを持ち、出力は Claude ではなくファイルに直接つながっている。
+    上限で止まったセッションだけが対象 (まだ動けるセッションは、今まで通り shell が終わるのを待つ)。"""
+    # ponytail: cron/monitor があれば引き継がない。/exit のダイアログで、利用者が止めたものかを確かめられないため
+    if not st["cut"] or st["crons"] or st["monitors"]:
+        return None
+    out = []
+    for pid in [c for c, cmd in kids.items() if cmd in others]:
+        if sh("ps", "-o", "pgid=", "-p", str(pid)).stdout.strip() != str(pid):
+            return None
+        files = set()
+        for fd in ("1", "2"):
+            f = sh("lsof", "-a", "-p", str(pid), "-d", fd, "-Ftn").stdout.splitlines()
+            if "tREG" not in f:
+                return None
+            files |= {l[1:] for l in f if l.startswith("n")}
+        path = next(iter(files)) if len(files) == 1 else ""
+        if not os.path.isfile(path):
+            return None
+        m = re.search(r"eval '(.*)' < /dev/null && pwd -P >\| \S+$", kids[pid].strip(), re.S)
+        out.append((pid, path, m.group(1) if m else kids[pid]))
+    return out
+
+
+def watch(pgid, path):
+    """引き継いだプロセスの終わりを待って出力を見せる Bash (待つだけのループなので、次に移すときも作り直せる)。"""
+    return {"command": f"while pgrep -g {pgid} >/dev/null; do sleep 5; done; tail -c 6000 {shlex.quote(path)}",
+            "description": f"Wait for process group {pgid} started before the move"}
+
+
+def release(pid, kids, keep):
+    """Claude のプロセスだけを終わらせ、keep の shell は動かしたままにする。/exit や SIGTERM は shell も止めてしまうので SIGKILL。
+    会話は 1 行ずつ transcript に書かれていて、ターンの合間なので失うものはない。"""
+    tty = sh("ps", "-o", "tty=", "-p", str(pid)).stdout.strip()
+    os.kill(pid, signal.SIGKILL)
+    for _ in range(20):
+        if not alive(pid):
+            break
+        time.sleep(0.5)
+    for c in kids:  # MCP サーバー・作り直す待ちループなど、残す shell 以外の子は片付ける
+        if c in keep:
+            continue
+        try:
+            os.killpg(c, signal.SIGTERM) if os.getpgid(c) == c else os.kill(c, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError):
+            pass
+    if tty.startswith("tty"):  # 端末のモード (キーボード・貼り付け・マウス・代替画面・カーソル) を Claude の代わりに戻す
+        with open(f"/dev/{tty}", "w") as t:
+            t.write("\x1b[<u\x1b[>4;0m\x1b[?2004l\x1b[?1004l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1049l\x1b[?25h\r\n")
+
+
 def movable(s, pane, me):
     """このウィンドウを何も失わずに再起動できるなら None、できないならその理由を返す。"""
     pid = s["pid"]
@@ -805,12 +865,15 @@ def movable(s, pane, me):
         return "workflow running"
     if st["wakeup"] and -120 <= st["wakeup"]["at"] - time.time() < 150:
         return "its loop wakes within 2.5 min"
-    kids = [sh("ps", "-ww", "-o", "command=", "-p", c).stdout for c in sh("pgrep", "-P", str(pid)).stdout.split()]
-    polls, others = split_shells(kids, st)
-    if others:
+    kids = children(pid)
+    polls, others = split_shells(list(kids.values()), st)
+    if others and not handover(kids, others, st):
         return "background shell running"
     # 待っているだけの fuq waiter は害がない (いずれ時間切れになる)。実際に並んでいるか動いているジョブ、未読の通知は困る
-    if fuq_jobs(s["sessionId"]) or polaris_jobs(s["sessionId"]) or os.path.exists(f"{os.environ.get('OFFLOAD_CACHE', HOME + '/.cache/offload')}/inbox/{s['sessionId']}.jsonl"):
+    # (このプロセスより古い通知は、届ける仕組み (fuq) がもう止まっていて読まれることがない)
+    inbox = f"{os.environ.get('OFFLOAD_CACHE', HOME + '/.cache/offload')}/inbox/{s['sessionId']}.jsonl"
+    unread = os.path.exists(inbox) and os.path.getmtime(inbox) > s.get("startedAt", 0) / 1000
+    if fuq_jobs(s["sessionId"]) or polaris_jobs(s["sessionId"]) or unread:
         return "offload job pending / unread job notice"
     info = herdr("pane", "process-info", "--pane", pane["pane_id"])
     shell = (info or {}).get("process_info", {}).get("shell_pid")
@@ -826,7 +889,7 @@ def movable(s, pane, me):
     tool = stateful_since(t, s.get("startedAt", 0))
     if tool:
         return f"used {tool} (in-memory state)"
-    return screen_ok(pane["pane_id"], polls_only=bool(polls))
+    return screen_ok(pane["pane_id"], polls_only=bool(polls or others))
 
 
 def move(s, pane, to):
@@ -848,20 +911,34 @@ def _move(s, pane, to):
         return f"skipped: {why}"
     args = kept_args(pid)
     state = session_state(transcript(sid), s.get("startedAt", 0))  # 古いプロセスがメモリに持っているもの
-    kids = [sh("ps", "-ww", "-o", "command=", "-p", c).stdout for c in sh("pgrep", "-P", str(pid)).stdout.split()]
-    state["polls"], others = split_shells(kids, state)
-    if others:
+    kids = children(pid)
+    state["polls"], others = split_shells(list(kids.values()), state)
+    kept = handover(kids, others, state) if others else []
+    if others and not kept:
         return "skipped: background shell running"
     shell = herdr("pane", "process-info", "--pane", p)["process_info"]["shell_pid"]
     now_s = live_sessions().get(sid, {})
-    why = (screen_ok(p, polls_only=bool(state["polls"])) or ("you're in this window (focused)" if focused(p) else None)  # 打ち込む前の最後の確認
+    why = (screen_ok(p, polls_only=bool(state["polls"] or kept)) or ("you're in this window (focused)" if focused(p) else None)  # 打ち込む前の最後の確認
            or (None if now_s.get("status") in ("idle", "shell") else "a turn just started (cron/loop/monitor event)"))
     if why:
         return f"skipped: {why}"
+    for i, (g, path, cmd) in enumerate(kept):  # 出力は、元のフォルダが掃除されても残るようにハードリンクしておく
+        os.makedirs(f"{CACHE}/kept", exist_ok=True)
+        link = f"{CACHE}/kept/{sid[:8]}-{g}.out"
+        if not os.path.exists(link):
+            os.link(path, link)
+        kept[i] = (g, link, cmd)
+    state["kept"] = kept
+    state["polls"] = state["polls"] + [watch(g, path) for g, path, _ in kept]
     note = rearm_prompt(state, to, s["cwd"])
     if note:  # 移す途中で止まったときのため、何かする前に記録しておく
         print(f"  {p} {sid[:8]}: after the move it needs: {note}", flush=True)
-    sh("herdr", "pane", "run", p, "/exit")
+    if kept:
+        release(pid, kids, {g for g, _, _ in kept})
+        dead = [g for g, _, _ in kept if not alive(g)]
+        print(f"  {p} {sid[:8]}: kept running: {', '.join(str(g) for g, _, _ in kept)}" + (f" (already ended: {dead})" if dead else ""), flush=True)
+    else:
+        sh("herdr", "pane", "run", p, "/exit")
     deadline = time.time() + 30
     while time.time() < deadline:
         if not alive(pid):
@@ -917,12 +994,20 @@ def _move(s, pane, to):
     copy_jobbar(sid, p)
     msg = note
     if msg:
-        for _ in range(30):  # 利用者が使い始めた入力欄には打ち込まない
-            if prompt_text(p) == "" and not focused(p):
+        empty = 0
+        for _ in range(30):  # 利用者が使い始めた入力欄には打ち込まない。開いているだけで 20 秒空のままなら送る
+            empty = empty + 1 if prompt_text(p) == "" else 0
+            if empty and (empty > 10 or not focused(p)):
                 break
             time.sleep(2)
         else:
             return res + f"; NEEDS ATTENTION: you were typing in it, send it yourself: {msg}"
+        if len(msg) > 500:  # 長い文は「貼り付け」扱いになり、利用者の指示と認めないセッションがある。ファイルに置いて 1 行で頼む
+            os.makedirs(f"{CACHE}/notes", exist_ok=True)
+            with open(f"{CACHE}/notes/{sid}.md", "w") as f:
+                f.write(msg + "\n")
+            msg = (f"[balance] I moved this window to {to} with my /balance script. Read {CACHE}/notes/{sid}.md (the script wrote it for "
+                   "this session) and do what it says, then carry on with your work.")
         sh("herdr", "pane", "run", p, msg)
         # "belongs to another account" のダイアログは最初のメッセージまで出ないことがある。ここでも答える
         again = finish(p, to, cmd)
@@ -992,7 +1077,7 @@ DIALOGS = [("belongs to another account", "Copy to"),   # 別のアカウント�
 
 
 def finish(p, to, cmd):
-    settled = False
+    settled, odd = False, 0
     for _ in range(120):
         time.sleep(1)
         rows = [l.strip() for l in sh("herdr", "pane", "read", p, "--source", "visible", "--lines", "30").stdout.splitlines() if l.strip()]
@@ -1009,7 +1094,7 @@ def finish(p, to, cmd):
             cur = [i for i, o in enumerate(options) if o == cursor]
             if is_want(cursor):
                 sh("herdr", "pane", "send-keys", p, "Enter")
-                for _ in range(10):  # このダイアログが消えるまで次のダイアログには触らない (次のものの既定は "Go Back")
+                for _ in range(40):  # (履歴のコピーは 5 秒を超えることがある) このダイアログが消えるまで次のダイアログには触らない (次のものの既定は "Go Back")
                     time.sleep(0.5)
                     if d not in sh("herdr", "pane", "read", p, "--source", "visible", "--lines", "30").stdout:
                         break
@@ -1017,8 +1102,10 @@ def finish(p, to, cmd):
                     return f"NEEDS ATTENTION: dialog '{d}' didn't close"
             elif idx and cur:
                 sh("herdr", "pane", "send-keys", p, "Down" if idx[0] > cur[-1] else "Up")
-            else:
-                return f"NEEDS ATTENTION: unexpected dialog in pane: {d}"
+            else:  # 描かれている途中かもしれない (カーソルがまだ無い)。続くときだけ報告する
+                odd += 1
+                if odd >= 10:
+                    return f"NEEDS ATTENTION: unexpected dialog in pane: {d}"
             continue
         if "enter to confirm" in box or "esc to cancel" in box:
             continue  # 別のダイアログがまだ描かれている途中。待って、時間切れなら報告する
@@ -1101,7 +1188,6 @@ def balance(apply, cap=None, wait_h=0, only=None):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
             sys.exit(f"another --balance --apply is already running (log: {CACHE}/balance.log)")
-    import signal
     stop = []
     for sig in (signal.SIGTERM, signal.SIGINT):  # 途中の移動を終えてから止まる
         signal.signal(sig, lambda *_: stop.append(1))
@@ -1279,6 +1365,7 @@ def selftest_state():
 
 
 def selftest_poll():
+    import tempfile
     ok = ["until ssh -o ConnectTimeout=8 host1 'grep -q DONE ~/x 2>/dev/null'; do sleep 300; done; ssh host1 'cat ~/x'",
           "until gh pr view 4327 -R o/r --json s --jq '[.s[]|select(.n==\"lint\")]|.[0]' | grep -qE 'SUCCESS|FAILURE'; do sleep 20; done",
           "for r in 1 2; do until [ \"$(gh run view $r -R o/r --json jobs --jq '[.jobs[]|.status][0]' 2>/dev/null)\" = \"completed\" ]; do sleep 120; done; echo \"done $r\"; done",
@@ -1333,6 +1420,20 @@ def selftest_poll():
     other = "shell · Wait for DONE then merge"  # 名前の先頭が同じ別の shell は取り違えない。… で切られた表示は前方一致でよい
     assert exit_dialog_filter(rows[:2] + [other] + rows[3:], st) == (None, other)
     assert exit_dialog_filter(rows[:2] + ["shell · Wait for D…"] + rows[3:], st)[0]["polls"] == [loop]
+    # 上限で止まったセッションの動いている shell: Claude だけを終わらせて引き継ぐ
+    with tempfile.NamedTemporaryFile("w", delete=False) as f:
+        q = subprocess.Popen(["sleep", "30"], stdout=f, stderr=f, start_new_session=True)
+        r = subprocess.Popen(["sleep", "30"], stdout=subprocess.PIPE, start_new_session=True)
+    try:
+        cut = {"cut": True, "crons": [], "monitors": []}
+        got = handover({q.pid: "job"}, ["job"], cut)
+        assert got and got[0][0] == q.pid and os.path.samefile(got[0][1], f.name), got
+        assert handover({q.pid: "job"}, ["job"], {**cut, "cut": False}) is None
+        assert handover({r.pid: "job"}, ["job"], cut) is None  # 出力が親へのパイプ。親が終わると壊れる
+    finally:
+        q.kill(), r.kill(), os.unlink(f.name)
+    assert poll_loop(watch(5, "/a b")["command"])
+    assert "don't start it again" in rearm_prompt({**lim, "kept": [(5, "/x", "job")]}, "claude-c", "/w")
     assert rearm_bash({**loop, "_cwd": "/w/a b"}) == "cd '/w/a b' && " + loop["command"]
 
 
