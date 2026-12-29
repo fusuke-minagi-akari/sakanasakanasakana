@@ -72,7 +72,12 @@ auto_switch = false
 # red      = "#ff6188"
 
 [experimental]
+switch_ascii_input_source_in_prefix = true   # Japanese IME must not swallow the key after the prefix
 pane_history = false
 # Inline image rendering via Kitty graphics protocol. Needs a Kitty-graphics outer terminal.
 # Active once you launch herdr inside Kitty.app (no effect in Apple Terminal).
 kitty_graphics = true
+
+# 0.9.5 の既定では herdr-claude-done.sh の「1 wakeup」「■ stopped」などが一覧に出ない。state_text で出す
+[ui.sidebar.agents]
+rows = [["state_icon", "agent", "state_text"], ["terminal_title_stripped"], ["workspace", "tab"]]

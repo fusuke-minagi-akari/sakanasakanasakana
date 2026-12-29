@@ -1,4 +1,4 @@
-  herdr keybinds — prefix = Alt+x   (press prefix, then the key)
+  herdr keybinds — prefix = Cmd+x (Linux: Alt+x)   (press prefix, then the key)
   ─────────────────────────────────────────────────────────────
   PANES
     prefix ←/↓/↑/→        focus pane in that direction
@@ -10,7 +10,7 @@
   AGENTS  (panel sorted by priority)
     prefix k               previous agent
     prefix j               next agent
-    prefix Alt+1..9        jump to agent N by priority rank
+    prefix 1..9            jump to agent N by priority rank
 
   COMMANDS
     prefix Alt+c           new Claude Code pane
