@@ -46,7 +46,8 @@ func countdown(_ t: Double?) -> String {
 // MARK: menu bar icon: per source a badge letter + stacked bars (5h on top, weekly below)
 
 func statusImage(_ sources: [Source]) -> NSImage {
-    let barW: CGFloat = 20, barH: CGFloat = 4, gap: CGFloat = 2, badgeW: CGFloat = 9, spacing: CGFloat = 7
+    // keep this narrow: macOS silently hides status items that don't fit right of the notch
+    let barW: CGFloat = 16, barH: CGFloat = 4, gap: CGFloat = 2, badgeW: CGFloat = 9, spacing: CGFloat = 4
     let width = CGFloat(sources.count) * (badgeW + 2 + barW) + CGFloat(max(0, sources.count - 1)) * spacing
     return NSImage(size: NSSize(width: max(width, 1), height: 18), flipped: false) { _ in
         var x: CGFloat = 0
@@ -152,7 +153,15 @@ func sourceView(_ s: Source) -> NSView {
 // MARK: app
 
 final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
-    let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+    // Without a saved position every launch lands leftmost, the first slot hidden by the notch when no
+    // external monitor is attached. Seed one near the system icons; Cmd-drag still overrides it.
+    let item: NSStatusItem = {
+        let key = "NSStatusItem Preferred Position usage"
+        if UserDefaults.standard.object(forKey: key) == nil { UserDefaults.standard.set(350, forKey: key) }
+        let i = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        i.autosaveName = "usage"
+        return i
+    }()
     var sources: [Source] = []
     var inFlight = false  // timer + "Refresh now" must not run usage.py concurrently
 
