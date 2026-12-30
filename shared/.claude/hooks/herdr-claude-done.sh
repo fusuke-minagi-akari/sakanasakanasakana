@@ -10,6 +10,9 @@
 # draws grey and last in the list. So orange = something is running, grey = will check back by itself, blue = finished, new.
 #
 # The agent list then shows "💬 msg returned" / "⏳ …" (will continue by itself) or "■ stopped" / "⚠ …" (needs you).
+# A turn whose last message asks the user something (🙋, or a question or "waiting for your OK" in its last 6 lines; tuned 12/30 on 6,700 logged turns) is shown as "blocked"
+# (first in the list), as "🙋 needs you", even with work pending and through later wakeups, until the user has typed a reply.
+# The "blocked" label and the fu_asked token (time of the ask) remember it.
 # Everything lives in herdr's memory, so a full disk doesn't matter, and herdr itself drops a wait that takes too long
 # (--ttl-ms): the session then surfaces as done.
 # Scripts must not trust herdr's "working" for a waiting pane: acct_pick.pane_sessions() turns it back into idle for them.
@@ -33,15 +36,27 @@ clear_wait() { meta "$1" --source fu:wait --clear-state-labels; }
 # the "unknown" label carries the status line text; a grey pane (see manifest) also shows it in the agent list, e.g. "1 wakeup"
 waiting() { stopped "$HERDR_PANE_ID" "■ stopped"; meta "$HERDR_PANE_ID" --source fu:wait --state-label "working=$2" --state-label "unknown=$3" --ttl-ms $(( $1 * 1000 )); }
 
+asked() { meta "$HERDR_PANE_ID" --source fu:ask --state-label "blocked=$1" --token "fu_asked=$2"; }
+clear_ask() { meta "$HERDR_PANE_ID" --source fu:ask --clear-state-labels --clear-token fu_asked; }
+# answered <time of the ask> <transcript>: the user has typed something since. Wakeups, task results and what our scripts type don't count
+open_ask() { herdr pane get "$HERDR_PANE_ID" 2>/dev/null | jq -r '.result.pane | [.state_labels.blocked // "■ stopped", .tokens.fu_asked // "-"] | @tsv' 2>/dev/null; }
+answered() {
+  local t
+  t=$(grep -a '"origin":{"kind":"human"' "$2" 2>/dev/null | grep -av -e '\[autopilot\] ' -e '\[balance\] ' | tail -1 | jq -r '.timestamp | sub("\\.[0-9]+Z$"; "Z") | fromdate' 2>/dev/null)
+  [[ $t =~ ^[0-9]+$ ]] && (( t >= $1 ))
+}
+
 line() {
-  local text
-  text=$(herdr pane get "$HERDR_PANE_ID" 2>/dev/null | jq -r '.result.pane.state_labels // {} | select(.working) | .unknown // "work pending"' 2>/dev/null)
+  local text pane
+  pane=$(herdr pane get "$HERDR_PANE_ID" 2>/dev/null)
+  text=$(jq -r '.result.pane.state_labels // {} | select(.working) | .unknown // "work pending"' 2>/dev/null <<<"$pane")
   # nothing wakes Claude when a detached codex ends, so look here, at every redraw
   if [[ $text == *"background codex"* ]] && ! detached; then
     text=${text#*background codex}; text=${text#, }
     if [ -n "$text" ]; then waiting 4800 "💬 msg returned" "$text"; else clear_wait "$HERDR_PANE_ID"; fi
   fi
-  [ -z "$text" ] || printf '✻ waiting: %s…' "$text"   # the "…" must stay last: herdr matches on it
+  if [ -n "$text" ]; then printf '✻ waiting: %s…' "$text"   # the "…" must stay last: herdr matches on it
+  else jq -j '.result.pane.state_labels.done // "" | select(startswith("🙋"))' 2>/dev/null <<<"$pane"; fi   # read by the fu_ask rule
 }
 
 at() { date -d "@$1" "$2" 2>/dev/null || date -r "$1" "$2"; }   # epoch to text: GNU, then macOS
@@ -69,7 +84,7 @@ if s:
   waiting $(( reset - now + 2700 )) "⏳ limit until $when" "limit, resumes after $when"
 }
 
-# herdr's own Claude rules plus fu_waiting. A local file replaces the downloaded one, so it is rebuilt whenever that one is updated.
+# herdr's own Claude rules plus fu_waiting and fu_ask. A local file replaces the downloaded one, so it is rebuilt whenever that one is updated.
 manifest() {
   local r=${XDG_STATE_HOME:-$HOME/.local/state}/herdr/agent-detection/remote/claude.toml l=${XDG_CONFIG_HOME:-$HOME/.config}/herdr/agent-detection/claude.toml
   [ -s "$r" ] || return 0
@@ -88,6 +103,20 @@ not = [
   { contains = ["esc to interrupt"] },
   { line_regex = ['✻ waiting: .*(background|lab job)'] },
   { line_regex = ['Waiting for [1-9]\d* background agents? to finish'] },
+  { line_regex = ['…\s+\(\d+[smh](?:\s|·)'] },
+]
+
+# An ask comes first even while subagents run: they keep the title spinner going, which osc_title_working (1100) reads as working
+[[rules]]
+id = "fu_ask"
+state = "blocked"
+priority = 1110
+visible_blocker = true
+region = "bottom_non_empty_lines(20)"
+line_regex = ['^\s*🙋 needs you']
+not = [
+  { contains = ["esc to interrupt"] },
+  { contains = ["esc to cancel"] },
   { line_regex = ['…\s+\(\d+[smh](?:\s|·)'] },
 ]
 RULE
@@ -124,12 +153,16 @@ codex() {
 }
 
 hook() {
-  local in ev sid bg sh cron once err src tr jobs=0 text="" cap=14400
+  local in ev sid bg sh cron once err src tr ask jobs=0 text="" cap=14400
   in=$(cat)
-  IFS=$'\t' read -r ev sid bg sh cron once err src tr < <(printf '%s' "$in" | jq -r '[.hook_event_name, .session_id,
+  IFS=$'\t' read -r ev sid bg sh cron once err src tr ask < <(printf '%s' "$in" | jq -r '[.hook_event_name, .session_id,
     ([.background_tasks[]? | select(.status == null or .status == "running" or .status == "pending")] | length, (map(select(.type == "shell")) | length)),
     (.session_crons // [] | length), ([.session_crons[]? | select(.recurring != true)] | length),
-    (.error // "-"), (.source // "-"), (.transcript_path // "-")] | @tsv') || return 0
+    (.error // "-"), (.source // "-"), (.transcript_path // "-"),
+    (.last_assistant_message // "" | if test("🙋") or (split("\n") | map(select(test("\\S"))) | .[-6:] | any(
+      test("[?？][\"”」）)*_`]*\\s*$")
+      or test("\\b(shall|should|can|may) I\\b[^.?]*\\?|\\b(want me to|do you want)\\b[^.?]*\\?|(need|waiting (for|on)) (you\\b(?! to know)|your (answer|ok\\b|go\\b|go-ahead|decision|reply|approval|call|token|input|confirmation|yes))|until you (say|answer|reply|confirm|approve)"; "i")
+      or test("ますか|ですか|でしょうか|(教えて|決めて|返事を|選んで|確認して)(ください|お願い)"))) then 1 else 0 end)] | @tsv') || return 0
   [[ $sid =~ ^[A-Za-z0-9_-]+$ ]] || return 0
   [ "$ev" = SessionStart ] && [ "$src" = compact ] && return 0   # same process, everything it waits for is still there
   [ "$ev" = Stop ] || clear_wait "$HERDR_PANE_ID"
@@ -141,8 +174,8 @@ hook() {
       else stopped "$HERDR_PANE_ID" "⚠ stopped (error)"; fi
       return 0 ;;
     SessionStart)
-      if [ "$src" != resume ]; then meta "$HERDR_PANE_ID" --source fu:state --clear-state-labels
-      else limited "$tr" || stopped "$HERDR_PANE_ID" "■ stopped"; fi
+      if [ "$src" != resume ]; then clear_ask; meta "$HERDR_PANE_ID" --source fu:state --clear-state-labels
+      else limited "$tr" || { err=$(open_ask); stopped "$HERDR_PANE_ID" "${err%%$'\t'*}"; }; fi
       return 0 ;;
     *) stopped "$HERDR_PANE_ID" "■ stopped"; return 0 ;;   # new turn
   esac
@@ -156,7 +189,14 @@ hook() {
   if (( bg )); then text+=", $bg background"; elif detached; then text+=", background codex"; fi
   (( ${jobs:-0} )) && text+=", $jobs lab job"   # before the wakeup: a narrow pane cuts off the end
   (( cron )) && text+=", $cron wakeup"
-  if [ -n "$text" ]; then
+  local since; since=$(open_ask); since=${since##*$'\t'}
+  if [ -z "$text" ] && armed "$sid"; then ask=0; clear_ask   # autopilot.py blocks this Stop and has Claude decide by itself
+  elif [ "$ask" = 1 ]; then since=$(date +%s)
+  elif [[ $since =~ ^[0-9]+$ ]]; then if answered "$since" "$tr"; then clear_ask; else ask=1; fi; fi
+  if [ "$ask" = 1 ]; then
+    asked "🙋 needs you$text" "$since"; clear_wait "$HERDR_PANE_ID"; stopped "$HERDR_PANE_ID" "🙋 needs you$text"
+    return 0
+  elif [ -n "$text" ]; then
     # ponytail: fixed limits. ScheduleWakeup fires within 1 h -> 80 min (autopilot.py nudges at 75); everything else 4 h
     # (about when fuq wait-notice gives up). Parse the cron schedule if 4 h proves wrong.
     (( once )) && cap=4800
@@ -180,8 +220,8 @@ selftest() {
 cd "$T"
 case "$1 $2" in
   "pane report-metadata") f=$3.$5; shift 5; : >"$f"
-    while [ $# -gt 0 ]; do case $1 in --state-label) printf '%s\n' "$2" >>"$f"; shift 2 ;; --ttl-ms) echo $(( $2 / 1000 )) >ttl; shift 2 ;; *) shift ;; esac; done ;;
-  "pane get") cat "$3".* 2>/dev/null | jq -Rn '{result:{pane:{state_labels:([inputs|capture("(?<key>[^=]+)=(?<value>.*)")]|from_entries)}}}' ;;
+    while [ $# -gt 0 ]; do case $1 in --state-label) printf '%s\n' "$2" >>"$f"; shift 2 ;; --token) echo "${2#*=}" >asked; shift 2 ;; --clear-token) : >asked; shift 2 ;; --ttl-ms) echo $(( $2 / 1000 )) >ttl; shift 2 ;; *) shift ;; esac; done ;;
+  "pane get") cat "$3".* 2>/dev/null | jq -Rn --arg a "$(cat asked 2>/dev/null)" '{result:{pane:{tokens:(if $a == "" then {} else {fu_asked:$a} end),state_labels:([inputs|capture("(?<key>[^=]+)=(?<value>.*)")]|from_entries)}}}' ;;
   "agent list") echo '{"result":{"agents":[{"agent":"codex","pane_id":"cx","state_labels":{"working":"old"}},{"agent":"claude","pane_id":"other"}]}}' ;;
   "notification show") echo x >>banner ;;
 esac
@@ -196,7 +236,8 @@ STUB
   ev() { printf '{"hook_event_name":"%s","session_id":"%s"%s}' "$1" "$2" "${3:+,$3}" | bash "$me" || { echo "FAIL exit code of $1"; exit 1; }; }
   is() {
     local l d; l=$(bash "$me" line); d=$(herdr pane get p | jq -r '.result.pane.state_labels.done // ""')
-    [ "$l" = "${2:+✻ waiting: $2…}" ] && [ "$d" = "$3" ] || { echo "FAIL $1: line '$l', done label '$d'"; exit 1; }
+    local want="${2:+✻ waiting: $2…}"; [[ $3 != 🙋* ]] || want=$3
+    [ "$l" = "$want" ] && [ "$d" = "$3" ] || { echo "FAIL $1: line '$l', done label '$d'"; exit 1; }
   }
   local B='"background_tasks":[{"status":"running"},{"status":"completed"}]' C='"session_crons":[{"recurring":false}]' S='■ stopped'
   ev Stop a "$B,$C"; is pending '1 background, 1 wakeup' "$S"; [ "$(cat "$t/ttl")" = 4800 ] || { echo "FAIL wakeup limit"; exit 1; }
@@ -206,6 +247,22 @@ STUB
   ev Stop a "$B"; ev StopFailure a '"error":"unknown"'; is 'API error' '' '⚠ stopped (error)'
   ev Stop a "$B"; [ ! -e "$t/banner" ] || { echo "FAIL banner while waiting"; exit 1; }
   ev Stop a; is finished '' "$S"; [ -e "$t/banner" ] || { echo "FAIL no banner"; exit 1; }
+  local Q='🙋 needs you, 1 background, 1 wakeup'
+  msg() { ev Stop "${3:-a}" "${2-$B,$C,}\"transcript_path\":\"$t/ask\",\"last_assistant_message\":\"$1\""; }
+  # said <seconds from now> <origin> <text>: what the transcript records for a prompt
+  said() { printf '{"type":"user","origin":{"kind":"%s"},"message":{"content":"%s"},"timestamp":"%s.123Z"}\n' "$2" "$3" "$(at $(( $(date -u +%s) + $1 )) +%s | jq -r 'todate | rtrimstr("Z")')" >>"$t/ask"; ev UserPromptSubmit a; }
+  said -60 human 'do it'
+  msg 'x\n🙋 **You:** merge it\n\n日本語。'; is 'ask with work pending' '' "$Q"
+  said 5 task-notification x; msg 'No change.'; is 'ask survives a wakeup' '' "$Q"
+  said 5 human '[balance] This window was just restarted'; msg 'Re-armed.'; is 'ask survives /balance' '' "$Q"
+  ev SessionStart a '"source":"resume"'; is 'ask is back right after a restart' '' "$Q"
+  said 5 human 'yes'; msg 'Why? Because.\nok'; is 'ask was answered' '1 background, 1 wakeup' "$S"
+  msg 'Done. **Merge it?**'; is question '' "$Q"; clear_ask
+  msg '**Still need your answer:** delete it or not.'; is 'ask without a question mark' '' "$Q"; clear_ask
+  msg '進めてよいですか。'; is 'ask in Japanese' '' "$Q"; clear_ask
+  msg 'Shall I start?' '' auto; is 'autopilot answers it' '' "$S"
+  msg 'ok' "$B,$C," auto; is 'and it does not come back' '1 background, 1 wakeup' "$S"
+  msg 'Shall I start?' "$B,$C," auto; is 'autonomous, but work pending' '' "$Q"; clear_ask
   ev Stop j; is 'lab job' '1 lab job' "$S"; [ "$(cat "$t/ttl")" = 14400 ] || { echo "FAIL job limit"; exit 1; }
   printf '#!/bin/sh\necho "1 77 03-05:06:47 zsh /x/shell-snapshots/y"; echo "2 77 11:59:00 zsh /x/shell-snapshots/y"; echo "5 2 11:59:00 sleep 60"; echo "6 2 11:59:00 grep x"; echo "3 78 13:00:00 zsh /x/shell-snapshots/y"\n' >"$t/bin/ps"; chmod +x "$t/bin/ps"
   export CLAUDE_PID=77
@@ -222,7 +279,7 @@ STUB
   cp "$t/ps1" "$t/bin/ps"; ev Stop a; is 'only a detached codex' 'background codex' "$S"
   printf '#!/bin/sh\n' >"$t/bin/ps"; is 'it ended' '' "$S"; is 'and stays ended' '' "$S"
   mkdir -p "$t/.local/state/herdr/agent-detection/remote"; echo 'id = "claude"' >"$t/.local/state/herdr/agent-detection/remote/claude.toml"
-  ev Stop a; [ "$(grep -cE '^id = "(claude|fu_waiting)"' "$t/.config/herdr/agent-detection/claude.toml")" = 2 ] || { echo "FAIL manifest"; exit 1; }
+  ev Stop a; [ "$(grep -cE '^id = "(claude|fu_waiting|fu_ask)"' "$t/.config/herdr/agent-detection/claude.toml")" = 3 ] || { echo "FAIL manifest"; exit 1; }
   ev SessionStart a '"source":"resume"'; is restart '' "$S"
   ev SessionStart a '"source":"startup"'; is 'new session' '' ''
   [ "$(cat "$t/cx.fu:state")" = "$(printf 'done=■ stopped\nidle=■ stopped')" ] && [ ! -s "$t/cx.fu:wait" ] || { echo "FAIL codex"; exit 1; }

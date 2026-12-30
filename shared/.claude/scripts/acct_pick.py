@@ -252,6 +252,9 @@ def pane_sessions(sessions):
                 if a.get("agent_status") in ("working", "unknown") and sessions[sid].get("status") in ("idle", "shell") \
                         and (a.get("state_labels") or {}).get("working"):
                     a["agent_status"] = "idle"
+                # 文章で質問して終わったセッション (🙋) は blocked と見せている。ダイアログは出ていないので、これも idle
+                if a.get("agent_status") == "blocked" and (a.get("state_labels") or {}).get("done", "").startswith("🙋"):
+                    a["agent_status"] = "idle"
                 out[sid] = a
     return out
 

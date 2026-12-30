@@ -324,6 +324,8 @@ def claude_panes(ap):
         if a.get("agent") == "claude" and sid and a["pane_id"] not in known:
             if a.get("agent_status") in ("working", "unknown") and (a.get("state_labels") or {}).get("working"):
                 a["agent_status"] = "idle"  # 起動待ち。pane_sessions() と同じ
+            if a.get("agent_status") == "blocked" and (a.get("state_labels") or {}).get("done", "").startswith("🙋"):
+                a["agent_status"] = "idle"  # 文章で質問して終わっただけで、ダイアログは出ていない
             panes.setdefault(sid, a)
     return panes
 
