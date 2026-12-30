@@ -84,7 +84,7 @@ if s:
   waiting $(( reset - now + 2700 )) "⏳ limit until $when" "limit, resumes after $when"
 }
 
-# herdr's own Claude rules plus fu_waiting and fu_ask. A local file replaces the downloaded one, so it is rebuilt whenever that one is updated.
+# herdr's own Claude rules plus fu_waiting, fu_ask and fu_dialog. A local file replaces the downloaded one, so it is rebuilt whenever that one is updated.
 manifest() {
   local r=${XDG_STATE_HOME:-$HOME/.local/state}/herdr/agent-detection/remote/claude.toml l=${XDG_CONFIG_HOME:-$HOME/.config}/herdr/agent-detection/claude.toml
   [ -s "$r" ] || return 0
@@ -118,6 +118,21 @@ not = [
   { contains = ["esc to interrupt"] },
   { contains = ["esc to cancel"] },
   { line_regex = ['…\s+\(\d+[smh](?:\s|·)'] },
+]
+
+# An open dialog, by its footer. herdr looks below the last horizontal rule, but a named session draws its name on one under the dialog,
+# and the rule for named sessions expects another order of hints (12/30: a question and a permission prompt hidden for 20-50 min).
+[[rules]]
+id = "fu_dialog"
+state = "blocked"
+priority = 1120
+region = "bottom_non_empty_lines(5)"
+visible_blocker = true
+contains = ["esc to cancel"]
+any = [
+  { contains = ["enter to select"] },
+  { contains = ["enter to confirm"] },
+  { contains = ["tab to amend"] },
 ]
 RULE
   } >"$l.$$"; } 2>/dev/null; then
@@ -160,8 +175,8 @@ hook() {
     (.session_crons // [] | length), ([.session_crons[]? | select(.recurring != true)] | length),
     (.error // "-"), (.source // "-"), (.transcript_path // "-"),
     (.last_assistant_message // "" | if test("🙋") or (split("\n") | map(select(test("\\S"))) | .[-6:] | any(
-      test("[?？][\"”」）)*_`]*\\s*$")
-      or test("\\b(shall|should|can|may) I\\b[^.?]*\\?|\\b(want me to|do you want)\\b[^.?]*\\?|(need|waiting (for|on)) (you\\b(?! to know)|your (answer|ok\\b|go\\b|go-ahead|decision|reply|approval|call|token|input|confirmation|yes))|until you (say|answer|reply|confirm|approve)"; "i")
+      test("[?？][\"”」）)*_`]*\\s*$|\\*\\*[^*]*[?？][\"”」）]*\\*\\*")
+      or test("\\b(shall|should|can|may) I\\b[^.?]*\\?|\\b(want me to|do you want)\\b[^.?]*\\?|(need|waiting (for|on)) (you\\b(?! to know)|your (answer|ok\\b|go\\b|go-ahead|decision|reply|approval|call|token|input|confirmation|yes))|\\bonce you(.ve| have)\\b|until you (say|answer|reply|confirm|approve)|\\b(reply|say|answer) (with )?\\**[\"“]|\\btell me (to|which|whether|what)\\b"; "i")
       or test("ますか|ですか|でしょうか|(教えて|決めて|返事を|選んで|確認して)(ください|お願い)"))) then 1 else 0 end)] | @tsv') || return 0
   [[ $sid =~ ^[A-Za-z0-9_-]+$ ]] || return 0
   [ "$ev" = SessionStart ] && [ "$src" = compact ] && return 0   # same process, everything it waits for is still there
@@ -259,6 +274,7 @@ STUB
   said 5 human 'yes'; msg 'Why? Because.\nok'; is 'ask was answered' '1 background, 1 wakeup' "$S"
   msg 'Done. **Merge it?**'; is question '' "$Q"; clear_ask
   msg '**Still need your answer:** delete it or not.'; is 'ask without a question mark' '' "$Q"; clear_ask
+  msg 'Reply **\"go\"** and I will start.'; is 'ask to reply with a word' '' "$Q"; clear_ask
   msg '進めてよいですか。'; is 'ask in Japanese' '' "$Q"; clear_ask
   msg 'Shall I start?' '' auto; is 'autopilot answers it' '' "$S"
   msg 'ok' "$B,$C," auto; is 'and it does not come back' '1 background, 1 wakeup' "$S"
@@ -279,7 +295,7 @@ STUB
   cp "$t/ps1" "$t/bin/ps"; ev Stop a; is 'only a detached codex' 'background codex' "$S"
   printf '#!/bin/sh\n' >"$t/bin/ps"; is 'it ended' '' "$S"; is 'and stays ended' '' "$S"
   mkdir -p "$t/.local/state/herdr/agent-detection/remote"; echo 'id = "claude"' >"$t/.local/state/herdr/agent-detection/remote/claude.toml"
-  ev Stop a; [ "$(grep -cE '^id = "(claude|fu_waiting|fu_ask)"' "$t/.config/herdr/agent-detection/claude.toml")" = 3 ] || { echo "FAIL manifest"; exit 1; }
+  ev Stop a; [ "$(grep -cE '^id = "(claude|fu_waiting|fu_ask|fu_dialog)"' "$t/.config/herdr/agent-detection/claude.toml")" = 4 ] || { echo "FAIL manifest"; exit 1; }
   ev SessionStart a '"source":"resume"'; is restart '' "$S"
   ev SessionStart a '"source":"startup"'; is 'new session' '' ''
   [ "$(cat "$t/cx.fu:state")" = "$(printf 'done=■ stopped\nidle=■ stopped')" ] && [ ! -s "$t/cx.fu:wait" ] || { echo "FAIL codex"; exit 1; }
