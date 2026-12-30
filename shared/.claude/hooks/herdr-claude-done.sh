@@ -10,7 +10,7 @@
 # draws grey and last in the list. So orange = something is running, grey = will check back by itself, blue = finished, new.
 #
 # The agent list then shows "💬 msg returned" / "⏳ …" (will continue by itself) or "■ stopped" / "⚠ …" (needs you).
-# A turn whose last message asks the user something (🙋, or a question or "waiting for your OK" in its last 6 lines; tuned 12/30 on 6,700 logged turns) is shown as "blocked"
+# A turn whose last message asks the user something (see ASK) is shown as "blocked"
 # (first in the list), as "🙋 needs you", even with work pending and through later wakeups, until the user has typed a reply.
 # The "blocked" label and the fu_asked token (time of the ask) remember it.
 # Everything lives in herdr's memory, so a full disk doesn't matter, and herdr itself drops a wait that takes too long
@@ -35,6 +35,18 @@ clear_wait() { meta "$1" --source fu:wait --clear-state-labels; }
 # waiting <seconds until it counts as stuck> <text for the agent list> <text for the status line>
 # the "unknown" label carries the status line text; a grey pane (see manifest) also shows it in the agent list, e.g. "1 wakeup"
 waiting() { stopped "$HERDR_PANE_ID" "■ stopped"; meta "$HERDR_PANE_ID" --source fu:wait --state-label "working=$2" --state-label "unknown=$3" --ttl-ms $(( $1 * 1000 )); }
+
+# Is a message asking the user for something the work depends on? Not: offers ("if you'd like", "no rush"), things for other people, quoted
+# text and code, or a 🙋 in mid-sentence as a mere marker. Tuned 12/30 on 6,700 logged turns: about 6 in 7 of its hits are real.
+ASK='def optional: test("\\bif (you|the|one|it|that|any)\\b[^.?]*(your (call|decision)|you(.d| would)? (like|want|prefer))|for later|no rush|not urgent|whenever you|optional|nothing (needs|is waiting on|for you|pending)|if you.d rather|急ぎでは|任意"; "i");
+def others: test("reviewer|review from|\\bsomeone\\b|\\bon site\\b|(needs?|for) (a|another) person|needed from people|real[- ](robot|arm)|before using|^[^a-z]*for later|you can ignore|I.ll tell you when"; "i");
+def ask: gsub("(?s)```.*?(```|$)"; "") | split("\n") | map(select(test("\\S") and (test("^\\s*>") | not)))
+  | any(.[]; test("^[\\s*#>|0-9.-]*🙋|🙋[\\s*]*(please|paste|run|open|reply|copy|connect|choose|pick|confirm|approve)\\b"; "i") and (optional | not) and (others | not))
+  or (.[-6:] | any(.[]; (optional | not) and (
+    test("[?？][\"”」）)*_`]*\\s*$|\\*\\*[^*]*[?？][\"”」）]*\\*\\*")
+    or test("\\b(shall|should|can|may) I\\b[^.?]*\\?|\\b(want me to|do you want)\\b[^.?]*\\?|(need|waiting (for|on)) (you\\b(?! to know)|your (\\w+ )?(answer|ok\\b|go\\b|go-ahead|decision|reply|approval|call|token|input|confirmation|yes))"; "i")
+    or test("(ますか|ですか|でしょうか|(教えて|決めて|返事を|選んで)(ください|お願い))"))));
+'
 
 asked() { meta "$HERDR_PANE_ID" --source fu:ask --state-label "blocked=$1" --token "fu_asked=$2"; }
 clear_ask() { meta "$HERDR_PANE_ID" --source fu:ask --clear-state-labels --clear-token fu_asked; }
@@ -170,14 +182,11 @@ codex() {
 hook() {
   local in ev sid bg sh cron once err src tr ask jobs=0 text="" cap=14400
   in=$(cat)
-  IFS=$'\t' read -r ev sid bg sh cron once err src tr ask < <(printf '%s' "$in" | jq -r '[.hook_event_name, .session_id,
+  IFS=$'\t' read -r ev sid bg sh cron once err src tr ask < <(printf '%s' "$in" | jq -r "$ASK"'[.hook_event_name, .session_id,
     ([.background_tasks[]? | select(.status == null or .status == "running" or .status == "pending")] | length, (map(select(.type == "shell")) | length)),
     (.session_crons // [] | length), ([.session_crons[]? | select(.recurring != true)] | length),
     (.error // "-"), (.source // "-"), (.transcript_path // "-"),
-    (.last_assistant_message // "" | if test("🙋") or (split("\n") | map(select(test("\\S"))) | .[-6:] | any(
-      test("[?？][\"”」）)*_`]*\\s*$|\\*\\*[^*]*[?？][\"”」）]*\\*\\*")
-      or test("\\b(shall|should|can|may) I\\b[^.?]*\\?|\\b(want me to|do you want)\\b[^.?]*\\?|(need|waiting (for|on)) (you\\b(?! to know)|your (answer|ok\\b|go\\b|go-ahead|decision|reply|approval|call|token|input|confirmation|yes))|\\bonce you(.ve| have)\\b|until you (say|answer|reply|confirm|approve)|\\b(reply|say|answer) (with )?\\**[\"“]|\\btell me (to|which|whether|what)\\b"; "i")
-      or test("ますか|ですか|でしょうか|(教えて|決めて|返事を|選んで|確認して)(ください|お願い)"))) then 1 else 0 end)] | @tsv') || return 0
+    (.last_assistant_message // "" | if ask then 1 else 0 end)] | @tsv') || return 0
   [[ $sid =~ ^[A-Za-z0-9_-]+$ ]] || return 0
   [ "$ev" = SessionStart ] && [ "$src" = compact ] && return 0   # same process, everything it waits for is still there
   [ "$ev" = Stop ] || clear_wait "$HERDR_PANE_ID"
@@ -274,7 +283,12 @@ STUB
   said 5 human 'yes'; msg 'Why? Because.\nok'; is 'ask was answered' '1 background, 1 wakeup' "$S"
   msg 'Done. **Merge it?**'; is question '' "$Q"; clear_ask
   msg '**Still need your answer:** delete it or not.'; is 'ask without a question mark' '' "$Q"; clear_ask
-  msg 'Reply **\"go\"** and I will start.'; is 'ask to reply with a word' '' "$Q"; clear_ask
+  msg 'The handover waits. 🙋 Paste the token there.'; is 'mid-line 🙋 with a request' '' "$Q"; clear_ask
+  local m; for m in '🙋 If the retrain should jump the queue, that is your decision.' 'Late.\n🙋 **Still open, no rush:** captions?' '## 🙋 You — nothing pending' \
+    'It is up to date. 🙋 It still needs one reviewer to approve.' 'To nudge them:\n```\n確認お願いできますか 🙏\n```' '> 消せない？' 'Tell 20niship, or tell me to handle it.' \
+    'Say **\"send DM\"** whenever you are ready.' '🙋 **Before using the real arm:** measure it.'; do
+    msg "$m"; is "not an ask: $m" '1 background, 1 wakeup' "$S"
+  done
   msg '進めてよいですか。'; is 'ask in Japanese' '' "$Q"; clear_ask
   msg 'Shall I start?' '' auto; is 'autopilot answers it' '' "$S"
   msg 'ok' "$B,$C," auto; is 'and it does not come back' '1 background, 1 wakeup' "$S"
